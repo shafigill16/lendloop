@@ -8,6 +8,11 @@
  * @module
  */
 
+import type * as lib_availability from "../lib/availability.js";
+import type * as lib_constants from "../lib/constants.js";
+import type * as lib_dates from "../lib/dates.js";
+import type * as lib_errors from "../lib/errors.js";
+import type * as lib_validators from "../lib/validators.js";
 import type * as smoke from "../smoke.js";
 
 import type {
@@ -17,6 +22,11 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  "lib/availability": typeof lib_availability;
+  "lib/constants": typeof lib_constants;
+  "lib/dates": typeof lib_dates;
+  "lib/errors": typeof lib_errors;
+  "lib/validators": typeof lib_validators;
   smoke: typeof smoke;
 }>;
 
