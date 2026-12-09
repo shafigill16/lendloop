@@ -13,7 +13,7 @@ export default defineSchema({
     name: v.string(),
     // The only part of a name other members ever see.
     firstName: v.string(),
-    // Left out when the sign-in identity carries no email claim.
+    // Left out when the sign-in identity carries no email claim. Kept in lower case.
     email: v.optional(v.string()),
     role: v.union(v.literal("user"), v.literal("admin")),
     trustedLender: v.boolean(),

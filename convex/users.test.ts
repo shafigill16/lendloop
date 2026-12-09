@@ -246,3 +246,45 @@ test("signing in again replaces a first name that an earlier version took from t
   expect(row).toMatchObject({ name: "grace", firstName: "Neighbour" });
   expect((await as.query(api.users.me, {}))?.firstName).toBe("Neighbour");
 });
+
+// What the operator types to find someone is compared without regard to case, so the address is
+// kept in lower case. The name that falls back to the start of it is not: that is only for show.
+test("store keeps the email in lower case, and a name taken from it as it was written", async () => {
+  const t = initTest();
+  const as = t.withIdentity({
+    subject: "user_jane",
+    email: "Jane.Doe@Example.COM",
+  });
+
+  const userId = await as.mutation(api.users.store, {});
+
+  expect(await t.run((ctx) => ctx.db.get(userId))).toMatchObject({
+    email: "jane.doe@example.com",
+    name: "Jane.Doe",
+    firstName: "Neighbour",
+  });
+  expect((await as.query(api.users.me, {}))?.hasEmail).toBe(true);
+});
+
+test("signing in again with the same address in other capitals is no change, and one account", async () => {
+  const t = initTest();
+  const first = t.withIdentity({ subject: "user_jane", email: "jane@example.com" });
+  const userId = await first.mutation(api.users.store, {});
+
+  const again = t.withIdentity({ subject: "user_jane", email: "Jane@Example.com" });
+  expect(await again.mutation(api.users.store, {})).toBe(userId);
+
+  expect(await t.run((ctx) => ctx.db.query("users").collect())).toHaveLength(1);
+  expect((await t.run((ctx) => ctx.db.get(userId)))?.email).toBe("jane@example.com");
+});
+
+test("signing in again lower-cases an address that an earlier version kept as it came", async () => {
+  const t = initTest();
+  const as = t.withIdentity({ subject: "user_jane", email: "Jane@Example.com" });
+  const userId = await as.mutation(api.users.store, {});
+  await t.run((ctx) => ctx.db.patch(userId, { email: "Jane@Example.com" }));
+
+  await as.mutation(api.users.store, {});
+
+  expect((await t.run((ctx) => ctx.db.get(userId)))?.email).toBe("jane@example.com");
+});
