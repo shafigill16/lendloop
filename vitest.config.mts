@@ -12,6 +12,8 @@ export default defineConfig({
         },
       },
       {
+        // Lets tests import through the "@/" alias that tsconfig.json defines.
+        resolve: { tsconfigPaths: true },
         test: {
           name: "frontend",
           include: ["lib/**/*.test.ts", "components/**/*.test.tsx"],
