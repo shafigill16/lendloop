@@ -628,6 +628,13 @@ const tabs = (html: string) =>
 const switches = (html: string) =>
   [...html.matchAll(/<button[^>]*role="switch"[^>]*>/g)].map(([tag]) => tag);
 
+// The words in each badge in some markup, in order. The words on the page are not enough to show
+// a badge is there: the admin page's own intro says "Trusted Lenders".
+const badges = (html: string) =>
+  [...html.matchAll(/<span data-slot="badge"[^>]*>([\s\S]*?)<\/span>/g)].map(
+    ([, inner]) => inner.replace(/<[^>]*>/g, "").trim(),
+  );
+
 describe("the admin page for a member who is not an admin", () => {
   // A page that does not exist has no explanation, and gives no hint of an admin area.
   test("says the page is not found, and nothing of why", () => {
@@ -705,9 +712,13 @@ describe("the listings tab", () => {
     expect(text).toContain("Cordless drill");
     expect(text).toContain("Power tools");
     expect(text).toContain("Ada Lovelace");
-    expect(text).toContain("Trusted Lender");
     expect(text).toContain("Available");
     expect(text).toContain("On loan until 12 Dec");
+    // The badge is looked for as an element, in the row of the listing whose owner is trusted, and
+    // not in the row of the one whose owner is not.
+    const [drill, ladder] = html.split("<tr").slice(2);
+    expect(badges(drill)).toContain("Trusted Lender");
+    expect(badges(ladder)).not.toContain("Trusted Lender");
     expect(html).toContain('href="/tools/k17abc"');
     expect(html).toContain('aria-label="Remove Cordless drill"');
     expect(html).toContain('aria-label="Remove Ladder"');
