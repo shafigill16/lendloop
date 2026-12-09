@@ -1,28 +1,14 @@
 "use client";
 
-import Link from "next/link";
 import { AdminListings } from "@/components/admin/AdminListings";
 import { AdminLoans } from "@/components/admin/AdminLoans";
 import { AdminUsers } from "@/components/admin/AdminUsers";
 import { AuditLogTable } from "@/components/admin/AuditLogTable";
 import { TableSkeleton } from "@/components/admin/TableStates";
 import { MemberGate } from "@/components/MemberGate";
+import { PageNotFound } from "@/components/PageNotFound";
 import { useMe } from "@/components/StoreUser";
-import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-
-// What anyone who is not an admin sees. It says nothing about why, or that there is an admin
-// area at all.
-function NotFound() {
-  return (
-    <div className="flex flex-col items-start gap-4 rounded-xl border border-dashed px-4 py-10">
-      <h1 className="text-lg font-medium">Page not found</h1>
-      <Button asChild variant="outline">
-        <Link href="/">Go to the home page</Link>
-      </Button>
-    </div>
-  );
-}
 
 // The four tabs. Only the open tab is mounted, so only its query is running.
 function AdminTabs() {
@@ -64,7 +50,9 @@ function AdminTabs() {
 // keeps the tabs off the screen.
 function AdminArea() {
   const { me } = useMe();
-  return me?.role === "admin" ? <AdminTabs /> : <NotFound />;
+  // Anyone who is not an admin gets the page-not-found page: it says nothing about why, or that
+  // there is an admin area at all.
+  return me?.role === "admin" ? <AdminTabs /> : <PageNotFound />;
 }
 
 export default function AdminPage() {
