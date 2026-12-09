@@ -4,6 +4,7 @@ import { api } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { initTest } from "./test.setup";
 import { expectFail, makeAdmin, signUp, type Tester } from "./test.helpers";
+import { cancelPendingRequests } from "./tools";
 
 // Every test runs at noon UTC on 10 December 2026. The clock is frozen so "today" and "later" in
 // the dates below stay put, and so the rate limiter's hourly window cannot roll over mid-test.
@@ -164,23 +165,42 @@ test("listPublic hides removed tools and tools on loan today", async () => {
   ]);
 });
 
-test("listPublic lists only tools whose availability is Available, so one booked for later is left out", async () => {
+test("listPublic lists a tool that is booked for later, but not one that is out today", async () => {
   const t = initTest();
   const ada = await signUp(t, ADA);
   const bob = await signUp(t, BOB);
+  const approve = (toolId: Id<"tools">, startDate: string, endDate: string) =>
+    insertLoan(t, {
+      toolId,
+      ownerId: ada.userId,
+      borrowerId: bob.userId,
+      status: "approved",
+      startDate,
+      endDate,
+    });
+
   await insertTool(t, ada.userId, { name: "Open drill" });
-  const booked = await insertTool(t, ada.userId, { name: "Wheelbarrow" });
-  await insertLoan(t, {
-    toolId: booked,
-    ownerId: ada.userId,
-    borrowerId: bob.userId,
-    status: "approved",
-    startDate: "2026-12-20",
-    endDate: "2026-12-22",
-  });
+
+  // Booked but not out yet, so it can still be borrowed before then and on other dates. One
+  // starts tomorrow, the tightest case, and one is further off.
+  const wheelbarrow = await insertTool(t, ada.userId, { name: "Wheelbarrow" });
+  await approve(wheelbarrow, "2026-12-11", "2026-12-12");
+  const trestle = await insertTool(t, ada.userId, { name: "Trestle" });
+  await approve(trestle, "2026-12-20", "2026-12-22");
+
+  // A loan that starts today has begun: out, not booked.
+  const jack = await insertTool(t, ada.userId, { name: "Pallet jack" });
+  await approve(jack, "2026-12-10", "2026-12-10");
+
+  // Out today with another booking behind it: still out, so still off the list.
+  const chainsaw = await insertTool(t, ada.userId, { name: "Chainsaw" });
+  await approve(chainsaw, "2026-12-09", "2026-12-11");
+  await approve(chainsaw, "2026-12-20", "2026-12-22");
 
   expect(names(await t.query(api.tools.listPublic, {}))).toEqual([
     "Open drill",
+    "Trestle",
+    "Wheelbarrow",
   ]);
 });
 
@@ -563,6 +583,67 @@ test("remove cancels pending requests and emits listing_removed to each borrower
   expect(names(await t.query(api.tools.listPublic, {}))).toEqual([
     "Garden fork",
   ]);
+});
+
+test("cancelPendingRequests cancels each waiting request, announces it, and returns how many", async () => {
+  const t = initTest();
+  const ada = await signUp(t, ADA);
+  const bob = await signUp(t, BOB);
+  const cleo = await signUp(t, CLEO);
+  const toolId = await insertTool(t, ada.userId);
+  const otherTool = await insertTool(t, ada.userId, {
+    name: "Garden fork",
+    category: "garden",
+  });
+  const loanOn = (
+    tool: Id<"tools">,
+    borrowerId: Id<"users">,
+    fields: LoanFields = {},
+  ) => insertLoan(t, { toolId: tool, ownerId: ada.userId, borrowerId, ...fields });
+
+  const fromBob = await loanOn(toolId, bob.userId);
+  const fromCleo = await loanOn(toolId, cleo.userId, {
+    startDate: "2026-12-14",
+    endDate: "2026-12-15",
+  });
+  const declined = await loanOn(toolId, bob.userId, { status: "declined" });
+  // An approved loan is not a waiting request: it stays exactly as it is.
+  const approved = await loanOn(toolId, cleo.userId, {
+    status: "approved",
+    startDate: "2026-12-20",
+    endDate: "2026-12-21",
+  });
+  const elsewhere = await loanOn(otherTool, bob.userId);
+
+  expect(await t.run((ctx) => cancelPendingRequests(ctx, toolId))).toBe(2);
+
+  const statusOf = async (id: Id<"loans">) =>
+    (await t.run((ctx) => ctx.db.get(id)))?.status;
+  expect(await statusOf(fromBob)).toBe("cancelled");
+  expect(await statusOf(fromCleo)).toBe("cancelled");
+  expect(await statusOf(declined)).toBe("declined");
+  expect(await statusOf(approved)).toBe("approved");
+  expect(await statusOf(elsewhere)).toBe("requested");
+
+  const events = await t.run((ctx) => ctx.db.query("outbox").collect());
+  expect(
+    Object.fromEntries(events.map((event) => [event.loanId, event.recipientId])),
+  ).toEqual({ [fromBob]: bob.userId, [fromCleo]: cleo.userId });
+  expect(events.map((event) => event.type)).toEqual([
+    "listing_removed",
+    "listing_removed",
+  ]);
+
+  // Only the requests are dealt with. Taking the listing down is the caller's job.
+  expect(await t.run((ctx) => ctx.db.get(toolId))).not.toHaveProperty(
+    "removedAt",
+  );
+
+  // Nothing is left to cancel, so a second call does nothing and says so.
+  expect(await t.run((ctx) => cancelPendingRequests(ctx, toolId))).toBe(0);
+  expect(await t.run((ctx) => ctx.db.query("outbox").collect())).toHaveLength(
+    2,
+  );
 });
 
 // ---- get, list, mine --------------------------------------------------------------------

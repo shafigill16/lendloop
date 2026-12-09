@@ -1,6 +1,10 @@
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
-import { query, type QueryCtx } from "./_generated/server";
+import {
+  query,
+  type MutationCtx,
+  type QueryCtx,
+} from "./_generated/server";
 import { computeAvailability, type Availability } from "./lib/availability";
 import {
   CATEGORIES,
@@ -57,6 +61,22 @@ async function pendingRequests(
       q.eq("toolId", toolId).eq("status", "requested"),
     )
     .collect();
+}
+
+// Calls off every request still waiting on the tool, and tells each borrower the listing is
+// gone, all inside the caller's transaction. Approved loans are left as they are. Returns how
+// many requests it cancelled. Exported so every way of taking a listing down does this the same
+// way.
+export async function cancelPendingRequests(
+  ctx: MutationCtx,
+  toolId: Id<"tools">,
+): Promise<number> {
+  const waiting = await pendingRequests(ctx, toolId);
+  for (const loan of waiting) {
+    await ctx.db.patch(loan._id, { status: "cancelled" });
+    await emitLoanEvent(ctx, "listing_removed", loan);
+  }
+  return waiting.length;
 }
 
 // A listing as `viewer` is allowed to see it. A plain function, not a Convex one, so any module
@@ -150,9 +170,9 @@ async function ownLiveTool(
   return tool;
 }
 
-// The one function open to anyone, signed in or not: the name and category of each tool that
-// can be borrowed today. No owner, no description, no loans. A tool that is on loan, or booked
-// for a later date, is not listed.
+// The one function open to anyone, signed in or not: the name and category of each tool that is
+// not removed and not on loan today. No owner, no description, no loans. A tool booked for a
+// later date is listed: it can still be borrowed before then, and on other dates.
 export const listPublic = query({
   args: {},
   handler: async (ctx) => {
@@ -160,12 +180,13 @@ export const listPublic = query({
     const tools = (await ctx.db.query("tools").collect()).filter(isLive);
     const rows = await Promise.all(
       tools.map(async (tool) => {
-        const available =
-          computeAvailability(await activeLoans(ctx, tool._id), today).kind ===
-          "available";
-        return available
-          ? { _id: tool._id, name: tool.name, category: tool.category }
-          : null;
+        const { kind } = computeAvailability(
+          await activeLoans(ctx, tool._id),
+          today,
+        );
+        return kind === "on_loan"
+          ? null
+          : { _id: tool._id, name: tool.name, category: tool.category };
       }),
     );
     return rows
@@ -252,10 +273,7 @@ export const remove = userMutation({
       );
     }
     // Everyone still waiting for an answer is told their request is off.
-    for (const loan of await pendingRequests(ctx, tool._id)) {
-      await ctx.db.patch(loan._id, { status: "cancelled" });
-      await emitLoanEvent(ctx, "listing_removed", loan);
-    }
+    await cancelPendingRequests(ctx, tool._id);
     await ctx.db.patch(tool._id, {
       removedAt: Date.now(),
       removedBy: ctx.user._id,
