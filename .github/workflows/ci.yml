@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  # Run by hand from the Actions tab. The secret scan then reads the whole history.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, lint, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Pakistan time (UTC+5, no daylight saving). Code that reads the machine's clock for a date
+      # then fails here the way it does on a UTC+5 machine, not only on a runner set to UTC.
+      TZ: Asia/Karachi
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      # No Convex deployment is needed: convex/_generated is committed.
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
+  gitleaks:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The action lists a pull request's commits through the API.
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The scan reads commit history, so it needs all of it.
+          fetch-depth: 0
+          persist-credentials: false
+      # A push is scanned from the parent of its first commit. The push that creates the repo's
+      # first branch starts at the root commit, which has no parent, so git fails and so does the
+      # step. That one push is skipped here; start this workflow by hand to scan the full history.
+      # Any other new branch is scanned when its pull request opens.
+      - uses: gitleaks/gitleaks-action@v3
+        if: github.event_name != 'push' || !github.event.created
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Comments on a pull request need write access. The job summary lists the findings.
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          # GITLEAKS_LICENSE is not set: the repo belongs to a personal account, and only an
+          # organization needs a key.
