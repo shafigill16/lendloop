@@ -799,6 +799,7 @@ test("auditLog shows Operator for grantAdmin entries", async () => {
       action: "user.trusted",
       targetType: "user",
       targetId: bob.userId,
+      targetLabel: "Bob Stone",
     },
     {
       _id: expect.any(String),
@@ -807,6 +808,7 @@ test("auditLog shows Operator for grantAdmin entries", async () => {
       action: "user.admin_granted",
       targetType: "user",
       targetId: ada.userId,
+      targetLabel: "Ada Lovelace",
     },
   ]);
   // The time is when the row was written.
@@ -853,6 +855,132 @@ test("auditLog shows who acted and why, and copes with an actor who is gone", as
       (entry) => entry.actorName,
     ),
   ).toEqual(["Root Admin", "Unknown user"]);
+});
+
+test("auditLog names each target, and says (deleted) once it is gone", async () => {
+  const { t, ada, bob, root } = await board();
+  const toolId = await insertTool(t, bob.userId, { name: "Hedge trimmer" });
+  await root.as.mutation(api.admin.removeListing, {
+    toolId,
+    reason: "Not a tool",
+  });
+  await root.as.mutation(api.admin.setTrusted, {
+    userId: ada.userId,
+    trusted: true,
+  });
+  const entries = () => root.as.query(api.admin.auditLog, {});
+
+  // A removal reads as the listing's name, which it still has because a removed listing is kept,
+  // and a trust change as the member's whole name. The id stays alongside.
+  expect(await entries()).toMatchObject([
+    {
+      action: "user.trusted",
+      targetType: "user",
+      targetId: ada.userId,
+      targetLabel: "Ada Lovelace",
+    },
+    {
+      action: "tool.removed",
+      targetType: "tool",
+      targetId: toolId,
+      targetLabel: "Hedge trimmer",
+    },
+  ]);
+
+  // Both rows are deleted later, which nothing in the app does. The entries stay, and say so.
+  await t.run(async (ctx) => {
+    await ctx.db.delete(toolId);
+    await ctx.db.delete(ada.userId);
+  });
+  expect(await entries()).toMatchObject([
+    { targetId: ada.userId, targetLabel: "(deleted)" },
+    { targetId: toolId, targetLabel: "(deleted)" },
+  ]);
+});
+
+test("auditLog names a loan by the tool on it, and says (deleted) when the loan or its tool is gone", async () => {
+  const { t, ada, bob, root } = await board();
+  const fork = await insertTool(t, ada.userId, {
+    name: "Garden fork",
+    category: "garden",
+  });
+  const ladder = await insertTool(t, ada.userId, { name: "Step ladder" });
+  const loanOn = (toolId: Id<"tools">, fields: LoanFields = {}) =>
+    insertLoan(t, {
+      toolId,
+      ownerId: ada.userId,
+      borrowerId: bob.userId,
+      ...fields,
+    });
+  const onFork = await loanOn(fork);
+  const onLadder = await loanOn(ladder);
+  const cancelled = await loanOn(fork, { status: "cancelled" });
+
+  // No admin action targets a loan yet, so these rows go straight into the log. Only the target
+  // matters here.
+  for (const loanId of [onFork, onLadder, cancelled]) {
+    await t.run((ctx) =>
+      ctx.db.insert("auditLog", {
+        action: "loan.changed",
+        targetType: "loan",
+        targetId: loanId,
+      }),
+    );
+  }
+  const labels = async () =>
+    (await root.as.query(api.admin.auditLog, {})).map(
+      (entry) => entry.targetLabel,
+    );
+
+  // A loan is named after its tool, whatever state the loan is in. Newest entry first.
+  expect(await labels()).toEqual(["Garden fork", "Step ladder", "Garden fork"]);
+
+  // The ladder's row is deleted outright, and so is the third loan's: neither can be named.
+  await t.run(async (ctx) => {
+    await ctx.db.delete(ladder);
+    await ctx.db.delete(cancelled);
+  });
+  expect(await labels()).toEqual(["(deleted)", "(deleted)", "Garden fork"]);
+
+  // A tool that was taken down rather than deleted still has its name.
+  await t.run((ctx) =>
+    ctx.db.patch(fork, { removedAt: Date.now(), removedBy: root.userId }),
+  );
+  expect(await labels()).toEqual(["(deleted)", "(deleted)", "Garden fork"]);
+});
+
+test("auditLog does not name a target through another table's id, or through text that is not an id", async () => {
+  const { t, ada, root } = await board();
+  const toolId = await insertTool(t, ada.userId, { name: "Cordless drill" });
+  const file = (
+    targetType: "tool" | "user" | "loan",
+    targetId: string,
+  ) =>
+    t.run((ctx) =>
+      ctx.db.insert("auditLog", { action: "tool.removed", targetType, targetId }),
+    );
+  // Each of these points at a row that exists, but not at one of the kind it is filed under.
+  await file("tool", ada.userId);
+  await file("user", toolId);
+  await file("loan", toolId);
+  // And this is not an id at all. Reading the log must not fail over it.
+  await file("tool", "not-an-id");
+
+  const log = await root.as.query(api.admin.auditLog, {});
+
+  expect(log.map((entry) => entry.targetLabel)).toEqual([
+    "(deleted)",
+    "(deleted)",
+    "(deleted)",
+    "(deleted)",
+  ]);
+  // The ids are shown as they were written.
+  expect(log.map((entry) => entry.targetId)).toEqual([
+    "not-an-id",
+    toolId,
+    toolId,
+    ada.userId,
+  ]);
 });
 
 test("auditLog returns the newest 100 entries, newest first", async () => {

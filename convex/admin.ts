@@ -1,5 +1,6 @@
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
+import type { QueryCtx } from "./_generated/server";
 import { writeAudit } from "./lib/audit";
 import { LIMITS } from "./lib/constants";
 import { fail } from "./lib/errors";
@@ -44,11 +45,46 @@ export type AuditEntry = {
   action: string;
   targetType: "tool" | "user" | "loan";
   targetId: string;
+  // What the target is called now, so the log reads without looking ids up: a listing's name, a
+  // member's whole name, or for a loan the name of its tool. "(deleted)" when it is gone.
+  targetLabel: string;
   reason?: string;
 };
 
 // How many entries the audit log shows.
 const AUDIT_LOG_SIZE = 100;
+
+// What an entry says about a target that cannot be named.
+const DELETED = "(deleted)";
+
+// The name of what an audit entry is about. `id` is only text, so it goes through normalizeId
+// first: an id that belongs to another table, or is no id at all, finds nothing here instead of
+// naming the wrong row or failing the whole log. A loan has no name of its own, so it is called
+// after its tool.
+async function targetLabel(
+  ctx: QueryCtx,
+  type: AuditEntry["targetType"],
+  id: string,
+): Promise<string> {
+  switch (type) {
+    case "tool": {
+      const toolId = ctx.db.normalizeId("tools", id);
+      const tool = toolId === null ? null : await ctx.db.get(toolId);
+      return tool?.name ?? DELETED;
+    }
+    case "user": {
+      const userId = ctx.db.normalizeId("users", id);
+      const user = userId === null ? null : await ctx.db.get(userId);
+      return user?.name ?? DELETED;
+    }
+    case "loan": {
+      const loanId = ctx.db.normalizeId("loans", id);
+      const loan = loanId === null ? null : await ctx.db.get(loanId);
+      const tool = loan === null ? null : await ctx.db.get(loan.toolId);
+      return tool?.name ?? DELETED;
+    }
+  }
+}
 
 // The reason an admin gives for a removal, trimmed and checked against the limits. A call that
 // skips the dialog gets the same answer as one that does not. Lengths count UTF-16 units, the way
@@ -199,20 +235,23 @@ export const auditLog = adminQuery({
       ),
     );
 
-    return rows.map((row) => ({
-      _id: row._id,
-      at: row._creationTime,
-      // No actor means an operator command: nobody was signed in. An account that has been
-      // deleted since still shows, under a name that says so, instead of breaking the log.
-      actorName:
-        row.actorId === undefined
-          ? "Operator"
-          : (actors.get(row.actorId)?.name ?? "Unknown user"),
-      action: row.action,
-      targetType: row.targetType,
-      targetId: row.targetId,
-      // Left out of what is sent when there was no reason: an undefined field is dropped.
-      reason: row.reason,
-    }));
+    return await Promise.all(
+      rows.map(async (row) => ({
+        _id: row._id,
+        at: row._creationTime,
+        // No actor means an operator command: nobody was signed in. An account that has been
+        // deleted since still shows, under a name that says so, instead of breaking the log.
+        actorName:
+          row.actorId === undefined
+            ? "Operator"
+            : (actors.get(row.actorId)?.name ?? "Unknown user"),
+        action: row.action,
+        targetType: row.targetType,
+        targetId: row.targetId,
+        targetLabel: await targetLabel(ctx, row.targetType, row.targetId),
+        // Left out of what is sent when there was no reason: an undefined field is dropped.
+        reason: row.reason,
+      })),
+    );
   },
 });
