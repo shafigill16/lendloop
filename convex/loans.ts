@@ -28,12 +28,20 @@ export type LoanView = {
   status: LoanStatus;
   // Approved, not returned, and past its last day.
   overdue: boolean;
+  // Its first day has come (UTC). Until then an approved loan is only a booking, which either side
+  // can still cancel or call off. From then on the tool is out, and the owner marks it returned.
+  started: boolean;
   ownerFirstName: string;
   borrowerFirstName: string;
   isOwner: boolean;
   isBorrower: boolean;
   createdAt: number;
 };
+
+// Whether the loan's first day has come. `today` is the UTC day, so the server and the screens
+// agree on it wherever the two people are.
+const hasStarted = (loan: Pick<Doc<"loans">, "startDate">, today: DateOnly) =>
+  loan.startDate <= today;
 
 // A loan as `viewer` is allowed to see it. A plain function, not a Convex one, so any module can
 // call it with its own query context and every screen shows a loan the same way.
@@ -49,6 +57,7 @@ export async function loanView(
     isOwner ? viewer : ctx.db.get(loan.ownerId),
     isBorrower ? viewer : ctx.db.get(loan.borrowerId),
   ]);
+  const today = todayUtc(Date.now());
   return {
     _id: loan._id,
     toolId: loan.toolId,
@@ -61,7 +70,8 @@ export async function loanView(
     overdue:
       loan.status === "approved" &&
       loan.returnedAt === undefined &&
-      loan.endDate < todayUtc(Date.now()),
+      loan.endDate < today,
+    started: hasStarted(loan, today),
     // Someone whose row has been deleted still shows, under a neutral name, instead of breaking
     // the page.
     ownerFirstName: owner?.firstName ?? "Neighbour",
@@ -81,7 +91,7 @@ const WHERE_IT_STANDS: Record<LoanStatus, string> = {
   returned: "already returned",
 };
 
-// The loan, for the one person who may act on it, while it is in the status the action needs. A
+// The loan, for the one person who may act on it, while it is in a status the action takes. A
 // loan that is not there is NOT_FOUND, the wrong person is FORBIDDEN, and the wrong status is a
 // CONFLICT. The person is checked before the status, so someone with no business with a loan
 // learns nothing about where it stands.
@@ -90,7 +100,7 @@ async function loanToAct(
   user: Doc<"users">,
   loanId: Id<"loans">,
   as: "owner" | "borrower",
-  status: LoanStatus,
+  statuses: readonly LoanStatus[],
 ): Promise<Doc<"loans">> {
   const loan = await ctx.db.get(loanId);
   if (loan === null) {
@@ -104,7 +114,7 @@ async function loanToAct(
         : "Only the person who asked to borrow can do this.",
     );
   }
-  if (loan.status !== status) {
+  if (!statuses.includes(loan.status)) {
     fail("CONFLICT", `This request is ${WHERE_IT_STANDS[loan.status]}.`);
   }
   return loan;
@@ -169,12 +179,26 @@ export const request = userMutation({
   },
 });
 
-// The borrower calls their own request off, while it is still waiting for an answer.
+// The borrower calls their own request off while it is still waiting for an answer, or an
+// approved booking before its first day. Once the tool is out, the owner closes the loan by
+// marking it returned, so a borrower cannot walk away from it.
 export const cancel = userMutation({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
-    const loan = await loanToAct(ctx, ctx.user, loanId, "borrower", "requested");
-    await ctx.db.patch(loan._id, { status: "cancelled" });
+    const loan = await loanToAct(ctx, ctx.user, loanId, "borrower", [
+      "requested",
+      "approved",
+    ]);
+    if (loan.status === "approved" && hasStarted(loan, todayUtc(Date.now()))) {
+      fail(
+        "CONFLICT",
+        "This loan has already started, so it can't be cancelled. The owner marks it returned when the tool is back.",
+      );
+    }
+    await ctx.db.patch(loan._id, {
+      status: "cancelled",
+      cancelledAt: Date.now(),
+    });
     await emitLoanEvent(ctx, "cancelled", loan);
     return null;
   },
@@ -186,7 +210,7 @@ export const cancel = userMutation({
 export const approve = userMutation({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
-    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", "requested");
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", ["requested"]);
     if (loan.endDate < todayUtc(Date.now())) {
       fail(
         "CONFLICT",
@@ -212,19 +236,46 @@ export const approve = userMutation({
 export const decline = userMutation({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
-    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", "requested");
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", ["requested"]);
     await ctx.db.patch(loan._id, { status: "declined", decidedAt: Date.now() });
     await emitLoanEvent(ctx, "declined", loan);
     return null;
   },
 });
 
+// The owner calls off a booking they approved, before its first day. The days are free again and
+// the borrower is told. A loan that has started is not called off: the tool is out, and the owner
+// marks it returned when it comes back.
+export const callOff = userMutation({
+  args: { loanId: v.id("loans") },
+  handler: async (ctx, { loanId }) => {
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", ["approved"]);
+    if (hasStarted(loan, todayUtc(Date.now()))) {
+      fail(
+        "CONFLICT",
+        "This loan has already started, so it can't be called off. Mark it returned when the tool is back.",
+      );
+    }
+    await ctx.db.patch(loan._id, {
+      status: "cancelled",
+      cancelledAt: Date.now(),
+    });
+    await emitLoanEvent(ctx, "called_off", loan);
+    return null;
+  },
+});
+
 // The owner confirms the tool is back, so a borrower cannot close a loan early. This frees the
-// tool, even if its listing has been taken down since.
+// tool, even if its listing has been taken down since. Only a loan that has started has gone out
+// to come back: before that it is a booking, and the owner calls it off instead. The borrower is
+// sent a receipt, so this is not something to do by mistake.
 export const markReturned = userMutation({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
-    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", "approved");
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", ["approved"]);
+    if (!hasStarted(loan, todayUtc(Date.now()))) {
+      fail("CONFLICT", "This loan hasn't started yet. Call it off instead.");
+    }
     await ctx.db.patch(loan._id, { status: "returned", returnedAt: Date.now() });
     await emitLoanEvent(ctx, "returned", loan);
     return null;

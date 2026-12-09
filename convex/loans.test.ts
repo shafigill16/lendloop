@@ -75,7 +75,7 @@ const ask = (
   endDate: string,
 ) => who.as.mutation(api.loans.request, { toolId, startDate, endDate });
 
-// The four things a person can do to a loan once it exists, so the tests that loop over them
+// The five things a person can do to a loan once it exists, so the tests that loop over them
 // read the same.
 const ACTIONS = {
   cancel: (who: Person, loanId: Id<"loans">) =>
@@ -84,6 +84,8 @@ const ACTIONS = {
     who.as.mutation(api.loans.approve, { loanId }),
   decline: (who: Person, loanId: Id<"loans">) =>
     who.as.mutation(api.loans.decline, { loanId }),
+  callOff: (who: Person, loanId: Id<"loans">) =>
+    who.as.mutation(api.loans.callOff, { loanId }),
   markReturned: (who: Person, loanId: Id<"loans">) =>
     who.as.mutation(api.loans.markReturned, { loanId }),
 };
@@ -130,10 +132,10 @@ const statusOf = async (t: Tester, loanId: Id<"loans">) =>
 const ids = (views: Array<{ _id: Id<"loans"> }>) => views.map((v) => v._id);
 
 // A mutation's own clock can sit a millisecond past the frozen one, so a time it writes is checked
-// to the second.
-function expectJustNow(ms: number | undefined) {
-  expect(ms).toBeGreaterThanOrEqual(Date.parse(NOW));
-  expect(ms).toBeLessThan(Date.parse(NOW) + 1000);
+// to the second. `at` is the moment the clock was set to, for a test that moves it.
+function expectJustNow(ms: number | undefined, at = NOW) {
+  expect(ms).toBeGreaterThanOrEqual(Date.parse(at));
+  expect(ms).toBeLessThan(Date.parse(at) + 1000);
 }
 
 // Every field a member gets about a loan. Nothing else may be added without a decision: the ids
@@ -147,6 +149,7 @@ const LOAN_VIEW_KEYS = [
   "endDate",
   "status",
   "overdue",
+  "started",
   "ownerFirstName",
   "borrowerFirstName",
   "isOwner",
@@ -185,11 +188,13 @@ test("borrower requests, owner approves, owner marks returned; one outbox event 
   expect(approved).not.toHaveProperty("returnedAt");
   expect(await availability()).toEqual({ kind: "booked", from: "2026-12-11" });
 
-  // Returned: the tool is back on the shelf.
+  // Returned: the tool is back on the shelf. It could only go out on the first day.
+  const firstDay = "2026-12-11T09:00:00Z";
+  vi.setSystemTime(new Date(firstDay));
   expect(await ACTIONS.markReturned(ada, loanId)).toBeNull();
   const back = await loanRow(t, loanId);
   expect(back).toMatchObject({ status: "returned" });
-  expectJustNow(back?.returnedAt);
+  expectJustNow(back?.returnedAt, firstDay);
   expect(await availability()).toEqual({ kind: "available" });
 
   // One event per step, told to the right person, in the order it happened.
@@ -349,6 +354,8 @@ test("an approved loan of the borrower's blocks overlapping asks until it is ret
   );
   expect(message).toMatch(/You already have/);
 
+  // Once the tool has gone out and come back, the days are Bob's to ask for again.
+  vi.setSystemTime(new Date("2026-12-11T09:00:00Z"));
   await ACTIONS.markReturned(ada, loanId);
   await ask(bob, toolId, "2026-12-12", "2026-12-12");
 });
@@ -388,6 +395,7 @@ test("request refuses days that another person's approved loan already covers", 
   await ask(cleo, toolId, TODAY, TODAY);
   await ask(cleo, toolId, "2026-12-15", "2026-12-16");
   await ask(cleo, fork, "2026-12-11", "2026-12-14");
+  vi.setSystemTime(new Date("2026-12-11T09:00:00Z"));
   await ACTIONS.markReturned(ada, bobs);
   await ask(cleo, toolId, "2026-12-11", "2026-12-14");
   expect(await allLoans(t)).toHaveLength(6);
@@ -475,6 +483,7 @@ test("a returned loan no longer blocks approval, and a loan on another tool neve
   await expectFail(ACTIONS.approve(ada, second), "CONFLICT");
 
   // Once Bob has brought the drill back, its days are free again.
+  vi.setSystemTime(new Date("2026-12-11T09:00:00Z"));
   await ACTIONS.markReturned(ada, first);
   await ACTIONS.approve(ada, second);
 
@@ -517,7 +526,7 @@ test("a request can be approved up to and including its last day, even once it h
 
 // ---- who may do what --------------------------------------------------------------------
 
-test("only the owner approves, declines or marks returned", async () => {
+test("only the owner approves, declines, calls off or marks returned", async () => {
   const { t, ada, bob, cleo, toolId } = await board();
   const root = await admin(t);
   const waiting = await ask(bob, toolId, "2026-12-11", "2026-12-12");
@@ -529,6 +538,7 @@ test("only the owner approves, declines or marks returned", async () => {
   for (const who of [bob, cleo, root]) {
     await expectFail(ACTIONS.approve(who, waiting), "FORBIDDEN");
     await expectFail(ACTIONS.decline(who, waiting), "FORBIDDEN");
+    await expectFail(ACTIONS.callOff(who, out), "FORBIDDEN");
     await expectFail(ACTIONS.markReturned(who, out), "FORBIDDEN");
   }
   // The person is checked before the status, so a stranger learns nothing about where it stands.
@@ -539,7 +549,7 @@ test("only the owner approves, declines or marks returned", async () => {
   expect(await outbox(t)).toEqual(told);
 });
 
-test("only the borrower cancels, and only while requested", async () => {
+test("only the borrower cancels", async () => {
   const { t, ada, bob, cleo, toolId } = await board();
   const root = await admin(t);
   const loanId = await ask(bob, toolId, "2026-12-11", "2026-12-12");
@@ -553,6 +563,7 @@ test("only the borrower cancels, and only while requested", async () => {
   expect(await ACTIONS.cancel(bob, loanId)).toBeNull();
   const row = await loanRow(t, loanId);
   expect(row).toMatchObject({ status: "cancelled" });
+  expectJustNow(row?.cancelledAt);
   // The owner decided nothing, so no decision time is written.
   expect(row).not.toHaveProperty("decidedAt");
   // The lender hears about it.
@@ -562,20 +573,131 @@ test("only the borrower cancels, and only while requested", async () => {
   ]);
   // Once it is off, it stays off.
   await expectFail(ACTIONS.cancel(bob, loanId), "CONFLICT");
-
-  // And a loan the owner has approved is no longer the borrower's to call off.
-  const approved = await ask(bob, toolId, "2026-12-14", "2026-12-15");
-  await ACTIONS.approve(ada, approved);
-  await expectFail(ACTIONS.cancel(bob, approved), "CONFLICT");
-  expect(await statusOf(t, approved)).toBe("approved");
 });
 
-// Each action only works from the status it is meant for.
+// ---- cancelling and calling off an approved booking -------------------------------------
+
+// An approved loan is a booking until its first day. Until then either side can end it; from the
+// first day the tool is out, and only the owner closes it, by marking it returned.
+
+test("the borrower can cancel an approved booking before its first day, and the lender is told", async () => {
+  const { t, ada, bob, cleo, toolId } = await board();
+  const loanId = await ask(bob, toolId, "2026-12-11", "2026-12-13");
+  await ACTIONS.approve(ada, loanId);
+  const approvedAt = (await loanRow(t, loanId))?.decidedAt;
+  const availability = async () =>
+    (await cleo.as.query(api.tools.get, { toolId }))?.availability;
+  expect(await availability()).toEqual({ kind: "booked", from: "2026-12-11" });
+
+  expect(await ACTIONS.cancel(bob, loanId)).toBeNull();
+
+  const row = await loanRow(t, loanId);
+  // The time of the approval stays as it was: it was approved, and then called off.
+  expect(row).toMatchObject({ status: "cancelled", decidedAt: approvedAt });
+  expectJustNow(row?.cancelledAt);
+  expect(row).not.toHaveProperty("returnedAt");
+  // The lender hears it as the cancellation it is.
+  expect((await outbox(t)).map((e) => [e.type, e.recipientId])).toEqual([
+    ["requested", ada.userId],
+    ["approved", bob.userId],
+    ["cancelled", ada.userId],
+  ]);
+  // The days are free: someone else can ask for them and be given them.
+  expect(await availability()).toEqual({ kind: "available" });
+  const next = await ask(cleo, toolId, "2026-12-11", "2026-12-13");
+  await ACTIONS.approve(ada, next);
+  // And once it is off, it stays off.
+  await expectFail(ACTIONS.cancel(bob, loanId), "CONFLICT");
+});
+
+test("the owner can call off an approved booking before its first day, and the borrower is told", async () => {
+  const { t, ada, bob, cleo, toolId } = await board();
+  const loanId = await ask(bob, toolId, "2026-12-11", "2026-12-13");
+  await ACTIONS.approve(ada, loanId);
+  const approvedAt = (await loanRow(t, loanId))?.decidedAt;
+
+  expect(await ACTIONS.callOff(ada, loanId)).toBeNull();
+
+  const row = await loanRow(t, loanId);
+  expect(row).toMatchObject({ status: "cancelled", decidedAt: approvedAt });
+  expectJustNow(row?.cancelledAt);
+  expect(row).not.toHaveProperty("returnedAt");
+  // The borrower hears about it, in words of its own: this is not the borrower's cancellation.
+  expect((await outbox(t)).map((e) => [e.type, e.recipientId])).toEqual([
+    ["requested", ada.userId],
+    ["approved", bob.userId],
+    ["called_off", bob.userId],
+  ]);
+  // The days are free again.
+  expect(
+    (await cleo.as.query(api.tools.get, { toolId }))?.availability,
+  ).toEqual({ kind: "available" });
+  const next = await ask(cleo, toolId, "2026-12-11", "2026-12-13");
+  await ACTIONS.approve(ada, next);
+  // Once it is off it stays off, whichever way anyone tries to end it.
+  await expectFail(ACTIONS.callOff(ada, loanId), "CONFLICT");
+  await expectFail(ACTIONS.cancel(bob, loanId), "CONFLICT");
+  await expectFail(ACTIONS.markReturned(ada, loanId), "CONFLICT");
+});
+
+test("once the tool is out, the borrower cannot cancel and the owner cannot call it off", async () => {
+  const { t, ada, bob, toolId } = await board();
+  // Approved, and its first day is today.
+  const loanId = await insertLoan(t, {
+    toolId,
+    ownerId: ada.userId,
+    borrowerId: bob.userId,
+    status: "approved",
+    startDate: TODAY,
+    endDate: "2026-12-12",
+    decidedAt: Date.now(),
+  });
+  const before = await loanRow(t, loanId);
+
+  const forBorrower = await expectFail(ACTIONS.cancel(bob, loanId), "CONFLICT");
+  const forOwner = await expectFail(ACTIONS.callOff(ada, loanId), "CONFLICT");
+
+  // Each is told why, and what is left to do.
+  expect(forBorrower).toMatch(/already started/);
+  expect(forOwner).toMatch(/already started/);
+  expect(forOwner).toMatch(/mark it returned/i);
+  expect(await loanRow(t, loanId)).toEqual(before);
+  expect(await outbox(t)).toEqual([]);
+
+  // Marking it returned is how it ends.
+  await ACTIONS.markReturned(ada, loanId);
+  expect(await statusOf(t, loanId)).toBe("returned");
+});
+
+test("markReturned waits for the loan to start, and points to calling it off", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loanId = await ask(bob, toolId, "2026-12-11", "2026-12-13");
+  await ACTIONS.approve(ada, loanId);
+  const before = await loanRow(t, loanId);
+  const told = await outbox(t);
+
+  const message = await expectFail(ACTIONS.markReturned(ada, loanId), "CONFLICT");
+
+  expect(message).toBe("This loan hasn't started yet. Call it off instead.");
+  // Nothing was written, and the borrower was not sent a receipt.
+  expect(await loanRow(t, loanId)).toEqual(before);
+  expect(await outbox(t)).toEqual(told);
+
+  // From midnight at the start of the first day the tool counts as out.
+  vi.setSystemTime(new Date("2026-12-11T00:00:00Z"));
+  await ACTIONS.markReturned(ada, loanId);
+  expect(await statusOf(t, loanId)).toBe("returned");
+});
+
+// Each action only works from the status it is meant for. Cancel and call off also have to wait
+// for the right moment, which the tests above cover; an approved loan that has not started is the
+// one status Cancel takes besides requested.
 const WRONG_STATUS = (
   [
-    ["cancel", "borrower", ["approved", "declined", "cancelled", "returned"]],
+    ["cancel", "borrower", ["declined", "cancelled", "returned"]],
     ["approve", "owner", ["approved", "declined", "cancelled", "returned"]],
     ["decline", "owner", ["approved", "declined", "cancelled", "returned"]],
+    ["callOff", "owner", ["requested", "declined", "cancelled", "returned"]],
     ["markReturned", "owner", ["requested", "declined", "cancelled", "returned"]],
   ] as const
 ).flatMap(([action, actor, statuses]) =>
@@ -661,6 +783,7 @@ test("myRequests and incoming show only the caller's loans, with first names onl
       endDate: "2026-12-12",
       status: "requested",
       overdue: false,
+      started: false,
       ownerFirstName: "Ada",
       borrowerFirstName: "Bob",
       isOwner: false,
@@ -755,7 +878,9 @@ test("loans on a removed tool still list with toolRemoved true", async () => {
     toolRemoved: true,
   });
 
-  // The loan that was out can still be marked returned, although the listing is gone.
+  // The loan that was out can still be marked returned once it has started, although the listing
+  // is gone.
+  vi.setSystemTime(new Date("2026-12-14T09:00:00Z"));
   await ACTIONS.markReturned(ada, out);
   expect(await statusOf(t, out)).toBe("returned");
 });
@@ -869,6 +994,53 @@ test("an approved loan turns overdue the day after its last day, and stops once 
   expect(await overdue()).toBe(false);
 });
 
+test("a loan has started from its first day, and not before", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loan = (fields: LoanFields) =>
+    insertLoan(t, {
+      toolId,
+      ownerId: ada.userId,
+      borrowerId: bob.userId,
+      ...fields,
+    });
+  const cases = {
+    "begins tomorrow": await loan({
+      status: "approved",
+      startDate: "2026-12-11",
+      endDate: "2026-12-12",
+    }),
+    "begins today": await loan({
+      status: "approved",
+      startDate: TODAY,
+      endDate: "2026-12-12",
+    }),
+    "began yesterday": await loan({
+      status: "approved",
+      startDate: "2026-12-09",
+      endDate: "2026-12-12",
+    }),
+    "asked for, begins tomorrow": await loan({
+      status: "requested",
+      startDate: "2026-12-11",
+      endDate: "2026-12-12",
+    }),
+  };
+
+  const views = await bob.as.query(api.loans.myRequests, {});
+  const started = new Map(views.map((view) => [view._id, view.started]));
+
+  expect(
+    Object.fromEntries(
+      Object.entries(cases).map(([name, id]) => [name, started.get(id)]),
+    ),
+  ).toEqual({
+    "begins tomorrow": false,
+    "begins today": true,
+    "began yesterday": true,
+    "asked for, begins tomorrow": false,
+  });
+});
+
 // "Today" is the UTC day. At these two moments the date where the server runs can differ from it:
 // late in the UTC day for places ahead of UTC (in Pakistan it is already 02:30 the next morning),
 // and early in the UTC day for places behind it (in Los Angeles it is still the evening before).
@@ -927,6 +1099,42 @@ test.each(DAY_EDGES)(
     const overdue = new Map(views.map((view) => [view._id, view.overdue]));
     expect(overdue.get(lateYesterday)).toBe(true);
     expect(overdue.get(lateToday)).toBe(false);
+  },
+);
+
+test.each(DAY_EDGES)(
+  "whether a loan has started, and so what can be done with it, follows the UTC day, $where",
+  async ({ clock }) => {
+    vi.setSystemTime(new Date(clock));
+    const { t, ada, bob, toolId } = await board();
+    const fork = await insertTool(t, ada.userId, { name: "Garden fork" });
+    const approved = (tool: Id<"tools">, startDate: string, endDate: string) =>
+      insertLoan(t, {
+        toolId: tool,
+        ownerId: ada.userId,
+        borrowerId: bob.userId,
+        status: "approved",
+        startDate,
+        endDate,
+      });
+    const startsToday = await approved(toolId, TODAY, "2026-12-12");
+    const startsTomorrow = await approved(fork, "2026-12-11", "2026-12-12");
+
+    const views = await bob.as.query(api.loans.myRequests, {});
+    const started = new Map(views.map((view) => [view._id, view.started]));
+    expect(started.get(startsToday)).toBe(true);
+    expect(started.get(startsTomorrow)).toBe(false);
+
+    // Out from today: nobody can call it off, and the owner can mark it returned.
+    await expectFail(ACTIONS.cancel(bob, startsToday), "CONFLICT");
+    await expectFail(ACTIONS.callOff(ada, startsToday), "CONFLICT");
+    await ACTIONS.markReturned(ada, startsToday);
+    // Not out until tomorrow: the other way round.
+    await expectFail(ACTIONS.markReturned(ada, startsTomorrow), "CONFLICT");
+    await ACTIONS.callOff(ada, startsTomorrow);
+
+    expect(await statusOf(t, startsToday)).toBe("returned");
+    expect(await statusOf(t, startsTomorrow)).toBe("cancelled");
   },
 );
 
@@ -989,6 +1197,7 @@ const SIGNED_OUT: Record<
   cancel: (t, { loanId }) => t.mutation(api.loans.cancel, { loanId }),
   approve: (t, { loanId }) => t.mutation(api.loans.approve, { loanId }),
   decline: (t, { loanId }) => t.mutation(api.loans.decline, { loanId }),
+  callOff: (t, { loanId }) => t.mutation(api.loans.callOff, { loanId }),
   markReturned: (t, { loanId }) =>
     t.mutation(api.loans.markReturned, { loanId }),
   myRequests: (t) => t.query(api.loans.myRequests, {}),

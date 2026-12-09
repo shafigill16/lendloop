@@ -45,6 +45,8 @@ export default defineSchema({
     status: vLoanStatus,
     decidedAt: v.optional(v.number()),
     returnedAt: v.optional(v.number()),
+    // When the borrower cancelled the request or booking, or the owner called the booking off.
+    cancelledAt: v.optional(v.number()),
   })
     .index("by_tool_status", ["toolId", "status"])
     .index("by_borrower", ["borrowerId"])

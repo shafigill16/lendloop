@@ -12,6 +12,7 @@ export const aLoan = (changes: Partial<LoanView> = {}): LoanView => ({
   endDate: "2026-12-24",
   status: "requested",
   overdue: false,
+  started: false,
   ownerFirstName: "Ada",
   borrowerFirstName: "Bob",
   isOwner: false,

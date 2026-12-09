@@ -271,7 +271,7 @@ export const remove = userMutation({
     if ((await activeLoans(ctx, tool._id)).length > 0) {
       fail(
         "CONFLICT",
-        "This tool has an approved loan that hasn't been returned. Mark it returned before you remove the listing.",
+        "This tool has an approved loan that hasn't been returned. A booking that hasn't started can be called off, and a loan that's out must be marked returned, before you remove the listing.",
       );
     }
     // Everyone still waiting for an answer is told their request is off.

@@ -2,14 +2,15 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "../_generated/server";
 import type { LoanEventType } from "./constants";
 
-// Who is told about each kind of event. The owner hears when someone asks to borrow and when
-// that request is called off. The borrower hears about everything the owner decides, and about
-// the listing being taken down under them.
+// Who is told about each kind of event. The owner hears when someone asks to borrow and when the
+// borrower cancels a request or a booking. The borrower hears about everything the owner decides,
+// including calling a booking off, and about the listing being taken down under them.
 const RECIPIENT: Record<LoanEventType, "owner" | "borrower"> = {
   requested: "owner",
   approved: "borrower",
   declined: "borrower",
   cancelled: "owner",
+  called_off: "borrower",
   returned: "borrower",
   listing_removed: "borrower",
 };

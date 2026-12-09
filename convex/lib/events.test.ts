@@ -5,19 +5,20 @@ import { LOAN_EVENT_TYPES, type LoanEventType } from "./constants";
 import { emitLoanEvent, recipientRole } from "./events";
 
 // Who hears about each kind of event, written out in full so the tests do not lean on the
-// code they check: the owner is told of a request and of a cancellation, the borrower of
-// everything the owner decides or does to the listing.
+// code they check: the owner is told of a request and of the borrower cancelling, the borrower of
+// everything the owner decides or does to a booking or to the listing.
 const TOLD: Record<LoanEventType, "owner" | "borrower"> = {
   requested: "owner",
   approved: "borrower",
   declined: "borrower",
   cancelled: "owner",
+  called_off: "borrower",
   returned: "borrower",
   listing_removed: "borrower",
 };
 
 test("recipientRole follows the table", () => {
-  // Built from the list of event types, so a seventh type fails here until it is decided.
+  // Built from the list of event types, so an eighth type fails here until it is decided.
   const actual = Object.fromEntries(
     LOAN_EVENT_TYPES.map((type) => [type, recipientRole(type)]),
   );

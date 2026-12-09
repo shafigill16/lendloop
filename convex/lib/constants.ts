@@ -33,7 +33,9 @@ export const CONDITION_LABELS: Record<Condition, string> = {
 };
 
 // A borrow request starts as "requested" and goes requested, approved, returned. It can also end
-// as "declined" (by the owner) or "cancelled" (by the borrower). "pending" is only an outbox status.
+// as "declined" (by the owner) or "cancelled". Cancelled covers a request the borrower withdrew,
+// a booking (an approved loan whose first day has not come) that either side called off, and a
+// request that was still waiting when its listing came down. "pending" is only an outbox status.
 export const LOAN_STATUSES = [
   "requested",
   "approved",
@@ -47,7 +49,10 @@ export const LOAN_EVENT_TYPES = [
   "requested",
   "approved",
   "declined",
+  // The borrower cancelled a request or a booking.
   "cancelled",
+  // The owner called off a booking they had approved.
+  "called_off",
   "returned",
   "listing_removed",
 ] as const;

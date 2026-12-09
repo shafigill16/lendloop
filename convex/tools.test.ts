@@ -459,7 +459,15 @@ test("remove is refused while an approved loan is out", async () => {
     endDate: "2026-12-21",
   });
 
-  await expectFail(ada.as.mutation(api.tools.remove, { toolId }), "CONFLICT");
+  const message = await expectFail(
+    ada.as.mutation(api.tools.remove, { toolId }),
+    "CONFLICT",
+  );
+  // The owner is told what ends each kind of loan: a booking is called off, a loan that is out is
+  // marked returned.
+  expect(message).toMatch(/hasn't started/);
+  expect(message).toMatch(/called off/);
+  expect(message).toMatch(/marked returned/);
 
   // Nothing happened: the listing is still there, the waiting request is still waiting, and
   // nobody was told anything.
@@ -470,18 +478,16 @@ test("remove is refused while an approved loan is out", async () => {
   expect(await t.run((ctx) => ctx.db.query("outbox").collect())).toEqual([]);
 
   // With the tool back, the listing can go.
-  await t.run((ctx) =>
-    ctx.db.patch(out, { status: "returned", returnedAt: Date.now() }),
-  );
+  await ada.as.mutation(api.loans.markReturned, { loanId: out });
   expect(await ada.as.mutation(api.tools.remove, { toolId })).toBeNull();
 });
 
-test("remove is refused for an approved loan that has not started yet", async () => {
+test("remove is refused for an approved loan that has not started yet, until it is called off", async () => {
   const t = initTest();
   const ada = await signUp(t, ADA);
   const bob = await signUp(t, BOB);
   const toolId = await insertTool(t, ada.userId);
-  await insertLoan(t, {
+  const booking = await insertLoan(t, {
     toolId,
     ownerId: ada.userId,
     borrowerId: bob.userId,
@@ -491,6 +497,10 @@ test("remove is refused for an approved loan that has not started yet", async ()
   });
 
   await expectFail(ada.as.mutation(api.tools.remove, { toolId }), "CONFLICT");
+
+  // The way out is the one the message gives: call the booking off, then take the listing down.
+  await ada.as.mutation(api.loans.callOff, { loanId: booking });
+  expect(await ada.as.mutation(api.tools.remove, { toolId })).toBeNull();
 });
 
 test("only the owner can remove", async () => {

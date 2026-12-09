@@ -141,6 +141,7 @@ const LOAN_VIEW_KEYS = [
   "endDate",
   "status",
   "overdue",
+  "started",
   "ownerFirstName",
   "borrowerFirstName",
   "isOwner",
