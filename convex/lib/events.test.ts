@@ -73,6 +73,29 @@ test.each(LOAN_EVENT_TYPES)(
   },
 );
 
+// A loan that has only just been inserted need not be read back: its id and its two people are all
+// an event is made from.
+test("emitLoanEvent needs only the loan's id and the two people on it", async () => {
+  const { t, owner, borrower, loan } = await oneLoan();
+
+  await t.run((ctx) =>
+    emitLoanEvent(ctx, "requested", {
+      _id: loan._id,
+      ownerId: loan.ownerId,
+      borrowerId: loan.borrowerId,
+    }),
+  );
+
+  const rows = await t.run((ctx) => ctx.db.query("outbox").collect());
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({
+    type: "requested",
+    loanId: loan._id,
+    recipientId: owner.userId,
+  });
+  expect(rows[0].recipientId).not.toBe(borrower.userId);
+});
+
 test("every event gets its own id, in UUID form", async () => {
   const { t, loan } = await oneLoan();
 

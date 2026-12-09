@@ -160,11 +160,11 @@ export const request = userMutation({
       endDate,
       status: "requested",
     });
-    const loan = await ctx.db.get(loanId);
-    if (loan === null) {
-      throw new Error("the loan was just inserted");
-    }
-    await emitLoanEvent(ctx, "requested", loan);
+    await emitLoanEvent(ctx, "requested", {
+      _id: loanId,
+      ownerId: tool.ownerId,
+      borrowerId: ctx.user._id,
+    });
     return loanId;
   },
 });

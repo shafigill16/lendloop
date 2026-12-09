@@ -20,11 +20,12 @@ export function recipientRole(type: LoanEventType): "owner" | "borrower" {
 
 // Queues one notification about a loan. It is written in the same transaction as the change
 // it reports, so a change that is rolled back never announces itself, and one that goes through
-// always does. The row waits as "pending" until it is sent.
+// always does. The row waits as "pending" until it is sent. It is made from the loan's id and its
+// two people alone, so a loan that has only just been inserted need not be read back.
 export async function emitLoanEvent(
   ctx: MutationCtx,
   type: LoanEventType,
-  loan: Doc<"loans">,
+  loan: Pick<Doc<"loans">, "_id" | "ownerId" | "borrowerId">,
 ): Promise<Id<"outbox">> {
   const recipientId =
     recipientRole(type) === "owner" ? loan.ownerId : loan.borrowerId;
