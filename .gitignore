@@ -39,6 +39,9 @@ yarn-error.log*
 # convex local deployment (convex/_generated/ IS committed)
 .convex/
 
+# clerk
+.clerk/
+
 # vercel
 .vercel
 
