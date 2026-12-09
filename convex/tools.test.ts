@@ -275,6 +275,17 @@ const REFUSED: Array<{ what: string; change: Partial<ListingFields> }> = [
   { what: "an empty name", change: { name: "" } },
   { what: "a name of one character", change: { name: " A " } },
   { what: "a name of 61 characters", change: { name: "n".repeat(61) } },
+  // Characters that cannot be seen, or that break a name across lines. Trimming only takes them
+  // off the ends, so these are inside the name or at its start.
+  { what: "a name with a NUL in it", change: { name: "Dr\u0000ill" } },
+  { what: "a name with a line break in it", change: { name: "Drill\nPro" } },
+  { what: "a name with a tab in it", change: { name: "Drill\tPro" } },
+  { what: "a name with DEL in it", change: { name: "Dri\u007Fll" } },
+  { what: "a name that starts with a bell", change: { name: "\u0007Drill" } },
+  {
+    what: "a name with a terminal escape sequence in it",
+    change: { name: "\u001B[31mDrill" },
+  },
   {
     what: "a description of 281 characters once trimmed",
     change: { description: ` ${"d".repeat(281)} ` },
@@ -302,6 +313,15 @@ test.each(REFUSED)("create refuses $what", async ({ change }) => {
 const ACCEPTED: Array<{ what: string; change: Partial<ListingFields> }> = [
   { what: "a name of 2 characters", change: { name: "Ax" } },
   { what: "a name of 60 characters", change: { name: "n".repeat(60) } },
+  // Only control characters are refused: letters from other languages, symbols and emoji are not.
+  {
+    what: "a name with accents, a dash and an emoji",
+    change: { name: "Perceuse à percussion – 18V \u{1F527}" },
+  },
+  {
+    what: "a name with punctuation in it",
+    change: { name: `Chef's knife (8", carbon-steel) #2` },
+  },
   {
     what: "a description of 280 characters",
     change: { description: "d".repeat(280) },
@@ -320,6 +340,29 @@ test.each(ACCEPTED)("create accepts $what", async ({ change }) => {
   await ada.as.mutation(api.tools.create, { ...DRILL, ...change });
 
   expect(await ada.as.query(api.tools.mine, {})).toHaveLength(1);
+});
+
+test("a name with a control character is refused in plain words, on create and on update", async () => {
+  const t = initTest();
+  const ada = await signUp(t, ADA);
+  const toolId = await insertTool(t, ada.userId);
+  const name = "Drill\u0000Pro";
+
+  const onCreate = await expectFail(
+    ada.as.mutation(api.tools.create, { ...DRILL, name }),
+    "INVALID_INPUT",
+  );
+  const onUpdate = await expectFail(
+    ada.as.mutation(api.tools.update, { toolId, ...DRILL, name }),
+    "INVALID_INPUT",
+  );
+
+  // The form shows this message as it is, so it says what is wrong, and not in code points.
+  for (const message of [onCreate, onUpdate]) {
+    expect(message).toBe(
+      "The name can't contain line breaks or other control characters.",
+    );
+  }
 });
 
 test("create is rate limited at 10 per hour", async () => {

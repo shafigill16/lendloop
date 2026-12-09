@@ -106,6 +106,15 @@ export async function toolSummary(
   };
 }
 
+// A control character is one below U+0020 or DEL (U+007F): it cannot be seen, and a tab or a line
+// break would split a name across lines. The description may hold line breaks, so only names are
+// checked.
+const hasControlCharacter = (text: string) =>
+  [...text].some((char) => {
+    const code = char.codePointAt(0) ?? 0;
+    return code < 0x20 || code === 0x7f;
+  });
+
 const isCategory = (value: string): value is Category =>
   (CATEGORIES as readonly string[]).includes(value);
 const isCondition = (value: string): value is Condition =>
@@ -138,6 +147,13 @@ function checkListing(input: {
     fail(
       "INVALID_INPUT",
       `The name must be ${LIMITS.toolNameMin} to ${LIMITS.toolNameMax} characters.`,
+    );
+  }
+  // Trimming has taken a tab or a line break off either end, so what is left is inside the name.
+  if (hasControlCharacter(name)) {
+    fail(
+      "INVALID_INPUT",
+      "The name can't contain line breaks or other control characters.",
     );
   }
   if (description.length > LIMITS.descriptionMax) {
