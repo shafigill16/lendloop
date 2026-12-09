@@ -53,11 +53,15 @@ export default defineSchema({
     .index("by_owner", ["ownerId"])
     .index("by_status", ["status"]),
 
-  // One row per notification about a loan, kept with its delivery status.
+  // One row per notification, kept with its delivery status. Most are about a loan; the notice that
+  // an admin took a listing down is about the listing alone, so it has no loan.
   outbox: defineTable({
     eventId: v.string(),
     type: vLoanEventType,
-    loanId: v.id("loans"),
+    loanId: v.optional(v.id("loans")),
+    // On every row queued from now on. Rows queued before it existed have none, and the tool is
+    // found through their loan instead.
+    toolId: v.optional(v.id("tools")),
     recipientId: v.id("users"),
     status: v.union(
       v.literal("pending"),
@@ -68,10 +72,59 @@ export default defineSchema({
     ),
     attempts: v.number(),
     lastError: v.optional(v.string()),
+    // When the next attempt is due, and when the last one was made.
+    nextAttemptAt: v.optional(v.number()),
+    lastAttemptAt: v.optional(v.number()),
+    deliveredAt: v.optional(v.number()),
+    // Why the row was left unsent on purpose.
+    skipReason: v.optional(
+      v.union(
+        v.literal("seed_user"),
+        v.literal("no_email"),
+        v.literal("daily_limit"),
+      ),
+    ),
+    // How many times an admin has sent the row again.
+    retries: v.optional(v.number()),
   })
     .index("by_status", ["status"])
     .index("by_event", ["eventId"])
     .index("by_loan", ["loanId"]),
+
+  // What the automation reports back about each email: one row for a notification from the outbox,
+  // one for a reminder. Kept so a loan's page and the admin can show what went out and what did not.
+  automationEvents: defineTable({
+    key: v.string(),
+    kind: v.union(v.literal("notification"), v.literal("reminder")),
+    loanId: v.optional(v.id("loans")),
+    outboxId: v.optional(v.id("outbox")),
+    recipientId: v.optional(v.id("users")),
+    outcome: v.union(v.literal("sent"), v.literal("failed")),
+    error: v.optional(v.string()),
+  })
+    .index("by_key", ["key"])
+    .index("by_loan", ["loanId"])
+    .index("by_kind", ["kind"]),
+
+  // A run of an n8n workflow that failed, as its error workflow reports it.
+  automationFailures: defineTable({
+    executionId: v.string(),
+    workflow: v.string(),
+    node: v.optional(v.string()),
+    message: v.string(),
+  }).index("by_execution", ["executionId"]),
+
+  // How many emails have gone out on each UTC day, counted here so the daily cap does not depend
+  // on anything n8n keeps.
+  emailDays: defineTable({
+    day: v.string(),
+    count: v.number(),
+  }).index("by_day", ["day"]),
+
+  // The switches an admin can flip. At most one row; with none, nothing is paused.
+  automationSettings: defineTable({
+    notificationsPaused: v.boolean(),
+  }),
 
   auditLog: defineTable({
     // Absent when the change came from an operator command, not from a signed-in user.
@@ -81,6 +134,7 @@ export default defineSchema({
       v.literal("tool"),
       v.literal("user"),
       v.literal("loan"),
+      v.literal("automation"),
     ),
     targetId: v.string(),
     reason: v.optional(v.string()),

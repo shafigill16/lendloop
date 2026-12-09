@@ -23,6 +23,10 @@ const ACTION_LABELS: Record<AuditAction, string> = {
   "user.untrusted": "Trusted Lender removed",
   "user.admin_granted": "Admin granted",
   "user.admin_revoked": "Admin revoked",
+  "automation.retried": "Email retried",
+  "automation.reminders_run": "Reminders run",
+  "automation.paused": "Emails paused",
+  "automation.resumed": "Emails resumed",
 };
 
 // An action this page has no words for is shown as it was stored rather than hidden.
@@ -36,6 +40,7 @@ const TARGET_LABELS: Record<AuditEntry["targetType"], string> = {
   tool: "Listing",
   user: "User",
   loan: "Loan",
+  automation: "Automation",
 };
 
 // A log entry without a reason, which is every one but a removal. The dash is for the eyes; a

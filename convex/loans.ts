@@ -172,6 +172,7 @@ export const request = userMutation({
     });
     await emitLoanEvent(ctx, "requested", {
       _id: loanId,
+      toolId: tool._id,
       ownerId: tool.ownerId,
       borrowerId: ctx.user._id,
     });

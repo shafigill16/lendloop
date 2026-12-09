@@ -6,7 +6,11 @@ export type AuditAction =
   | "user.trusted"
   | "user.untrusted"
   | "user.admin_granted"
-  | "user.admin_revoked";
+  | "user.admin_revoked"
+  | "automation.retried"
+  | "automation.reminders_run"
+  | "automation.paused"
+  | "automation.resumed";
 
 // One row per change an admin or the operator makes to someone else's data. It is written in
 // the same mutation as the change, so the log can never miss one or show one that did not happen.
@@ -16,7 +20,7 @@ export async function writeAudit(
     // Left out for an operator command, which has no signed-in user behind it.
     actorId?: Id<"users">;
     action: AuditAction;
-    targetType: "tool" | "user" | "loan";
+    targetType: "tool" | "user" | "loan" | "automation";
     targetId: string;
     reason?: string;
   },

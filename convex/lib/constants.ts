@@ -55,6 +55,9 @@ export const LOAN_EVENT_TYPES = [
   "called_off",
   "returned",
   "listing_removed",
+  // An admin took the listing down, and its owner is told why. Unlike the others it is about a
+  // listing and no loan.
+  "listing_taken_down",
 ] as const;
 export type LoanEventType = (typeof LOAN_EVENT_TYPES)[number];
 

@@ -4,6 +4,7 @@ import type { QueryCtx } from "./_generated/server";
 import { writeAudit } from "./lib/audit";
 import { LIMITS } from "./lib/constants";
 import { fail } from "./lib/errors";
+import { emitToolEvent } from "./lib/events";
 import { adminMutation, adminQuery } from "./lib/functions";
 import { vLoanStatus } from "./lib/validators";
 import { loanView } from "./loans";
@@ -43,10 +44,11 @@ export type AuditEntry = {
   at: number;
   actorName: string;
   action: string;
-  targetType: "tool" | "user" | "loan";
+  targetType: "tool" | "user" | "loan" | "automation";
   targetId: string;
   // What the target is called now, so the log reads without looking ids up: a listing's name, a
-  // member's whole name, or for a loan the name of its tool. "(deleted)" when it is gone.
+  // member's whole name, or for a loan the name of its tool. "(deleted)" when it is gone. The
+  // automation is one thing with no row of its own, so it has one name.
   targetLabel: string;
   reason?: string;
 };
@@ -83,6 +85,8 @@ async function targetLabel(
       const tool = loan === null ? null : await ctx.db.get(loan.toolId);
       return tool?.name ?? DELETED;
     }
+    case "automation":
+      return "Email automation";
   }
 }
 
@@ -102,7 +106,8 @@ function checkReason(reason: string): string {
 
 // Takes any listing down, with the reason. Unlike its owner, an admin does not have to wait for a
 // loan that is out to come back: that loan stays as it is, so the lender can still mark it
-// returned. Requests that are still waiting are called off, and each borrower is told.
+// returned. Requests that are still waiting are called off, and each borrower is told. So is the
+// owner, with the reason, since it was not their own doing.
 export const removeListing = adminMutation({
   args: { toolId: v.id("tools"), reason: v.string() },
   handler: async (ctx, { toolId, reason }) => {
@@ -121,6 +126,7 @@ export const removeListing = adminMutation({
       removedBy: ctx.user._id,
       removedReason: why,
     });
+    await emitToolEvent(ctx, "listing_taken_down", tool);
     await writeAudit(ctx, {
       actorId: ctx.user._id,
       action: "tool.removed",

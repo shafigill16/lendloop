@@ -604,12 +604,14 @@ test("remove cancels pending requests and emits listing_removed to each borrower
   expect(await statusOf(returned)).toBe("returned");
   expect(await statusOf(elsewhere)).toBe("requested");
 
-  // One event per cancelled request, each for the person who asked.
+  // One event per cancelled request, each for the person who asked and for the tool. The owner
+  // took the listing down themselves, so unlike an admin's removal there is no notice to them.
   const events = await t.run((ctx) => ctx.db.query("outbox").collect());
   expect(events).toHaveLength(2);
   for (const event of events) {
     expect(event).toMatchObject({
       type: "listing_removed",
+      toolId,
       status: "pending",
       attempts: 0,
     });

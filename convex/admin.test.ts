@@ -293,19 +293,30 @@ test("removeListing hides the tool, cancels pending requests, keeps approved loa
   expect(await loanStatus(t, returned)).toBe("returned");
   expect(await loanStatus(t, elsewhere)).toBe("requested");
 
-  // One event per cancelled request, each for the person who asked, and none for anything else.
+  // One listing_removed per cancelled request, each for the person who asked and none for anything
+  // else, and one listing_taken_down for the owner, who is told about the listing and not about a
+  // loan.
   const events = await outbox(t);
-  expect(events).toHaveLength(2);
-  for (const event of events) {
-    expect(event).toMatchObject({
-      type: "listing_removed",
-      status: "pending",
-      attempts: 0,
-    });
+  expect(events).toHaveLength(3);
+  const closed = events.filter((event) => event.type === "listing_removed");
+  expect(closed).toHaveLength(2);
+  for (const event of closed) {
+    expect(event).toMatchObject({ toolId, status: "pending", attempts: 0 });
   }
   expect(
-    Object.fromEntries(events.map((event) => [event.loanId, event.recipientId])),
+    Object.fromEntries(closed.map((event) => [event.loanId, event.recipientId])),
   ).toEqual({ [fromBob]: bob.userId, [fromCleo]: cleo.userId });
+  const takenDown = events.filter(
+    (event) => event.type === "listing_taken_down",
+  );
+  expect(takenDown).toHaveLength(1);
+  expect(takenDown[0]).toMatchObject({
+    toolId,
+    recipientId: ada.userId,
+    status: "pending",
+    attempts: 0,
+  });
+  expect(takenDown[0]).not.toHaveProperty("loanId");
 
   // One audit row, with the admin as the actor and the reason as given (trimmed).
   const audit = await auditRows(t);
@@ -321,6 +332,28 @@ test("removeListing hides the tool, cancels pending requests, keeps approved loa
   // The lender can still take the tool back in, although the listing is gone.
   await ada.as.mutation(api.loans.markReturned, { loanId: out });
   expect(await loanStatus(t, out)).toBe("returned");
+});
+
+test("removeListing tells the owner even when no request was waiting", async () => {
+  const { t, ada, root } = await board();
+  const toolId = await insertTool(t, ada.userId);
+
+  await root.as.mutation(api.admin.removeListing, {
+    toolId,
+    reason: "Not a tool",
+  });
+
+  // Nobody asked for the tool, so there is no listing_removed row, and the owner's notice is the
+  // only event.
+  expect(await outbox(t)).toMatchObject([
+    {
+      type: "listing_taken_down",
+      toolId,
+      recipientId: ada.userId,
+      status: "pending",
+      attempts: 0,
+    },
+  ]);
 });
 
 test("removeListing refuses a reason shorter than 3 characters", async () => {
@@ -404,15 +437,18 @@ test("removeListing refuses a listing that is missing or already removed, and ke
     "NOT_FOUND",
   );
   expect(await auditRows(t)).toEqual([]);
+  expect(await outbox(t)).toEqual([]);
 
   await root.as.mutation(api.admin.removeListing, {
     toolId,
     reason: "Not a tool",
   });
   const first = await toolRow(t, toolId);
+  const told = await outbox(t);
+  expect(told).toMatchObject([{ type: "listing_taken_down" }]);
 
   // A second admin gets to it a moment later: refused, and the first removal's who, when and why
-  // are left as they were, with no second row in the log.
+  // are left as they were, with no second row in the log and no second notice to the owner.
   const second = await signUp(t, { subject: "user_second", name: "Second Admin" });
   await makeAdmin(t, second.userId);
   const message = await expectFail(
@@ -425,6 +461,7 @@ test("removeListing refuses a listing that is missing or already removed, and ke
   expect(message).toMatch(/already been removed/);
   expect(await toolRow(t, toolId)).toEqual(first);
   expect(await auditRows(t)).toHaveLength(1);
+  expect(await outbox(t)).toEqual(told);
 });
 
 // ---- setTrusted -------------------------------------------------------------------------
@@ -981,6 +1018,28 @@ test("auditLog does not name a target through another table's id, or through tex
     toolId,
     toolId,
     ada.userId,
+  ]);
+});
+
+test("auditLog shows an automation entry under a name, since there is no row to look up", async () => {
+  const { t, root } = await board();
+  await t.run((ctx) =>
+    writeAudit(ctx, {
+      actorId: root.userId,
+      action: "automation.paused",
+      targetType: "automation",
+      targetId: "notifications",
+    }),
+  );
+
+  expect(await root.as.query(api.admin.auditLog, {})).toMatchObject([
+    {
+      actorName: "Root Admin",
+      action: "automation.paused",
+      targetType: "automation",
+      targetId: "notifications",
+      targetLabel: "Email automation",
+    },
   ]);
 });
 

@@ -31,6 +31,33 @@ test("writeAudit records the actor, the action, the target and the reason", asyn
   });
 });
 
+test("writeAudit takes an automation action on an automation target", async () => {
+  const t = initTest();
+  const { userId: adminId } = await signUp(t, {
+    subject: "user_admin",
+    name: "Ada Lovelace",
+  });
+
+  await t.run((ctx) =>
+    writeAudit(ctx, {
+      actorId: adminId,
+      action: "automation.paused",
+      targetType: "automation",
+      targetId: "notifications",
+    }),
+  );
+
+  const rows = await t.run((ctx) => ctx.db.query("auditLog").collect());
+  expect(rows).toMatchObject([
+    {
+      actorId: adminId,
+      action: "automation.paused",
+      targetType: "automation",
+      targetId: "notifications",
+    },
+  ]);
+});
+
 test("writeAudit leaves the actor and reason out when there are none", async () => {
   const t = initTest();
 
