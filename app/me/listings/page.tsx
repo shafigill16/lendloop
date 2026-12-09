@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { messageFrom } from "@/lib/error-message";
+import { removalDescription } from "@/lib/removal-copy";
 
 type Listing = FunctionReturnType<typeof api.tools.mine>[number];
 
@@ -59,14 +60,6 @@ function PendingRequests({ count }: { count: number }) {
       {count} pending {count === 1 ? "request" : "requests"}
     </Link>
   );
-}
-
-// What else removing a listing does: it calls off the requests still waiting on it.
-function removalWarning(pending: number): string {
-  if (pending === 0) return "";
-  const which =
-    pending === 1 ? "The request" : `The ${pending} requests`;
-  return `${which} waiting on it will be called off, and the people who asked will be told. `;
 }
 
 function ListingRow({
@@ -136,8 +129,7 @@ function ListingRow({
               <AlertDialogHeader>
                 <AlertDialogTitle>Remove this listing?</AlertDialogTitle>
                 <AlertDialogDescription className="wrap-anywhere">
-                  {tool.name} will come down from the board.{" "}
-                  {removalWarning(tool.pendingCount)}This can&apos;t be undone.
+                  {removalDescription(tool.name, tool.pendingCount)}
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
