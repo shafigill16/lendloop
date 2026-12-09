@@ -5,6 +5,7 @@ import { useMutation } from "convex/react";
 import { CheckIcon, PackageCheckIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
+import type { Id } from "@/convex/_generated/dataModel";
 import type { LoanView } from "@/convex/loans";
 import {
   AlertDialog,
@@ -21,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { formatDateRange } from "@/lib/date-only";
 import { messageFrom } from "@/lib/error-message";
 
-type LoanAction = "approve" | "decline" | "cancel" | "markReturned";
+export type LoanAction = "approve" | "decline" | "cancel" | "markReturned";
 
 // What this person may do with the loan as it stands now. The server is the authority: it
 // refuses anyone else and any other status. This only keeps buttons that would be refused off
@@ -37,16 +38,32 @@ function actionsFor(
   return [];
 }
 
-// Calls the server for one action and says how it went in a toast: `done` when it worked, the
-// server's own words when it refused (a request that has moved on, dates that now clash). It
-// always finishes, so the caller can always put its buttons back.
+// The server call behind each action, as useMutation hands it out.
+type Mutations = Record<
+  LoanAction,
+  (args: { loanId: Id<"loans"> }) => Promise<unknown>
+>;
+
+// What the toast says when each action worked.
+const DONE: Record<LoanAction, string> = {
+  approve: "Request approved.",
+  decline: "Request declined.",
+  cancel: "Request cancelled.",
+  markReturned: "Marked as returned.",
+};
+
+// Does one action on a loan: calls its own server function, then says how it went in a toast.
+// That is `DONE` when it worked, and the server's own words when it refused (a request that has
+// moved on, dates that now clash). It always finishes, so the caller can always put its buttons
+// back.
 export async function runLoanAction(
-  call: () => Promise<unknown>,
-  done: string,
+  action: LoanAction,
+  loanId: Id<"loans">,
+  mutations: Mutations,
 ): Promise<void> {
   try {
-    await call();
-    toast.success(done);
+    await mutations[action]({ loanId });
+    toast.success(DONE[action]);
   } catch (err) {
     toast.error(messageFrom(err));
   }
@@ -110,24 +127,26 @@ function ConfirmButton({
 // mark the tool returned. Draws nothing when there is nothing to do. Declining and cancelling
 // ask first; approving and marking returned do not.
 export function LoanActions({ loan }: { loan: LoanView }) {
-  const approve = useMutation(api.loans.approve);
-  const decline = useMutation(api.loans.decline);
-  const cancel = useMutation(api.loans.cancel);
-  const markReturned = useMutation(api.loans.markReturned);
+  const mutations: Mutations = {
+    approve: useMutation(api.loans.approve),
+    decline: useMutation(api.loans.decline),
+    cancel: useMutation(api.loans.cancel),
+    markReturned: useMutation(api.loans.markReturned),
+  };
   // One action at a time: while the server is answering, the buttons wait.
   const [busy, setBusy] = useState(false);
 
-  async function perform(call: () => Promise<unknown>, done: string) {
+  async function perform(action: LoanAction) {
     if (busy) return;
     setBusy(true);
-    await runLoanAction(call, done);
+    await runLoanAction(action, loan._id, mutations);
     setBusy(false);
   }
 
   const actions = actionsFor(loan);
   if (actions.length === 0) return null;
 
-  const { _id: loanId, toolName } = loan;
+  const { toolName } = loan;
   const when = formatDateRange(loan.startDate, loan.endDate);
 
   return (
@@ -139,9 +158,7 @@ export function LoanActions({ loan }: { loan: LoanView }) {
           size="sm"
           disabled={busy}
           aria-label={`Approve ${loan.borrowerFirstName}'s request for ${toolName}`}
-          onClick={() =>
-            void perform(() => approve({ loanId }), "Request approved.")
-          }
+          onClick={() => void perform("approve")}
         >
           <CheckIcon data-icon="inline-start" aria-hidden="true" />
           Approve
@@ -157,9 +174,7 @@ export function LoanActions({ loan }: { loan: LoanView }) {
           keepLabel="Go back"
           confirmLabel="Decline request"
           disabled={busy}
-          onConfirm={() =>
-            void perform(() => decline({ loanId }), "Request declined.")
-          }
+          onConfirm={() => void perform("decline")}
         />
       )}
       {actions.includes("cancel") && (
@@ -172,9 +187,7 @@ export function LoanActions({ loan }: { loan: LoanView }) {
           keepLabel="Keep request"
           confirmLabel="Cancel request"
           disabled={busy}
-          onConfirm={() =>
-            void perform(() => cancel({ loanId }), "Request cancelled.")
-          }
+          onConfirm={() => void perform("cancel")}
         />
       )}
       {actions.includes("markReturned") && (
@@ -184,9 +197,7 @@ export function LoanActions({ loan }: { loan: LoanView }) {
           size="sm"
           disabled={busy}
           aria-label={`Mark returned: ${toolName}`}
-          onClick={() =>
-            void perform(() => markReturned({ loanId }), "Marked as returned.")
-          }
+          onClick={() => void perform("markReturned")}
         >
           <PackageCheckIcon data-icon="inline-start" aria-hidden="true" />
           Mark returned

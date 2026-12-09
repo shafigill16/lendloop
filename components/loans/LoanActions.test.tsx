@@ -2,9 +2,10 @@ import { ConvexError } from "convex/values";
 import { renderToStaticMarkup } from "react-dom/server";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import type { Id } from "@/convex/_generated/dataModel";
 import { LOAN_STATUSES, type LoanStatus } from "@/convex/lib/constants";
 import type { LoanView } from "@/convex/loans";
-import { LoanActions, runLoanAction } from "./LoanActions";
+import { LoanActions, runLoanAction, type LoanAction } from "./LoanActions";
 import { aLoan } from "./loan.fixtures";
 
 vi.mock("convex/react", () => ({ useMutation: () => vi.fn() }));
@@ -112,38 +113,62 @@ describe("LoanActions", () => {
 });
 
 describe("runLoanAction", () => {
+  const loanId = "j57abc" as Id<"loans">;
+  // One stand-in for each server function, so a test can see which of them was called.
+  const server = () => ({
+    approve: vi.fn().mockResolvedValue(null),
+    decline: vi.fn().mockResolvedValue(null),
+    cancel: vi.fn().mockResolvedValue(null),
+    markReturned: vi.fn().mockResolvedValue(null),
+  });
+
   beforeEach(() => {
     vi.mocked(toast.success).mockClear();
     vi.mocked(toast.error).mockClear();
   });
 
-  test("calls the server, then says it is done", async () => {
-    const call = vi.fn().mockResolvedValue(null);
-    await runLoanAction(call, "Request approved.");
-    expect(call).toHaveBeenCalledOnce();
-    expect(toast.success).toHaveBeenCalledWith("Request approved.");
-    expect(toast.error).not.toHaveBeenCalled();
-  });
+  // Approve and Decline take the same arguments, so only this tells a button that calls the
+  // wrong one from one that calls the right one.
+  test.each([
+    ["approve", "Request approved."],
+    ["decline", "Request declined."],
+    ["cancel", "Request cancelled."],
+    ["markReturned", "Marked as returned."],
+  ] as const satisfies ReadonlyArray<readonly [LoanAction, string]>)(
+    "%s calls its own server function with the loan's id, then says %s",
+    async (action, said) => {
+      const calls = server();
+      await runLoanAction(action, loanId, calls);
+      for (const [name, call] of Object.entries(calls)) {
+        if (name === action) expect(call).toHaveBeenCalledExactlyOnceWith({ loanId });
+        else expect(call).not.toHaveBeenCalled();
+      }
+      expect(toast.success).toHaveBeenCalledExactlyOnceWith(said);
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
 
   // The check in the brief: a second request for days that are already approved cannot be
   // approved, and the toast says why in the server's words.
   test("shows the server's own message when it refuses", async () => {
     const message =
       "You've already approved a loan of this tool that overlaps these dates.";
-    await runLoanAction(
-      () => Promise.reject(new ConvexError({ code: "CONFLICT", message })),
-      "Request approved.",
-    );
-    expect(toast.error).toHaveBeenCalledWith(message);
+    const calls = {
+      ...server(),
+      approve: vi.fn().mockRejectedValue(new ConvexError({ code: "CONFLICT", message })),
+    };
+    await runLoanAction("approve", loanId, calls);
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
     expect(toast.success).not.toHaveBeenCalled();
   });
 
   test("shows a plain message, never the details, for any other failure", async () => {
-    await runLoanAction(
-      () => Promise.reject(new Error("connect ECONNREFUSED 10.0.0.5:3210")),
-      "Request approved.",
-    );
-    expect(toast.error).toHaveBeenCalledWith(
+    const calls = {
+      ...server(),
+      approve: vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED 10.0.0.5:3210")),
+    };
+    await runLoanAction("approve", loanId, calls);
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
       "Something went wrong. Please try again.",
     );
     expect(toast.success).not.toHaveBeenCalled();
@@ -151,8 +176,7 @@ describe("runLoanAction", () => {
 
   // The buttons wait while the server answers, and come back when this is over.
   test("finishes even when the call fails, so the buttons can come back", async () => {
-    await expect(
-      runLoanAction(() => Promise.reject(new Error("offline")), "Done."),
-    ).resolves.toBeUndefined();
+    const calls = { ...server(), decline: vi.fn().mockRejectedValue(new Error("offline")) };
+    await expect(runLoanAction("decline", loanId, calls)).resolves.toBeUndefined();
   });
 });
