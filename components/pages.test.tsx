@@ -1,6 +1,7 @@
-// The pages rendered on the server, in each state they can be in: the tools pages and the loan
-// pages. Convex and the router are replaced by stand-ins that answer from `mock`, so no network
-// or browser is needed. Pakistan time, UTC+5, where the day can differ from the day in UTC.
+// The pages rendered on the server, in each state they can be in: the tools pages, the loan
+// pages and the admin page with its four tabs. Convex and the router are replaced by stand-ins
+// that answer from `mock`, so no network or browser is needed. Pakistan time, UTC+5, where the
+// day can differ from the day in UTC.
 process.env.TZ = "Asia/Karachi";
 
 import type { ReactElement, ReactNode } from "react";
@@ -54,6 +55,7 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/tools",
 }));
 
+import AdminPage from "@/app/admin/page";
 import LoanPage from "@/app/loans/[loanId]/page";
 import IncomingPage from "@/app/me/incoming/page";
 import ListingsPage from "@/app/me/listings/page";
@@ -61,7 +63,11 @@ import RequestsPage from "@/app/me/requests/page";
 import ToolPage from "@/app/tools/[toolId]/page";
 import ToolsPage from "@/app/tools/page";
 import type { Id } from "@/convex/_generated/dataModel";
+import type { AdminTool, AdminUser, AuditEntry } from "@/convex/admin";
 import type { ToolSummary } from "@/convex/tools";
+import { AdminLoans } from "@/components/admin/AdminLoans";
+import { AdminUsers } from "@/components/admin/AdminUsers";
+import { AuditLogTable } from "@/components/admin/AuditLogTable";
 import { aLoan } from "@/components/loans/loan.fixtures";
 
 const SIGN_IN = "Sign in to lend or borrow";
@@ -102,6 +108,10 @@ function render(page: ReactElement) {
 const asked = (name: string) =>
   mock.asked.filter((call) => call.name === name).map((call) => call.args);
 
+// Every admin-only query the page asked, by name. A member who is not an admin must ask none.
+const adminQueries = () =>
+  mock.asked.map((call) => call.name).filter((name) => name.startsWith("admin:"));
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -125,6 +135,7 @@ describe.each([
     loading: "Loading incoming requests",
   },
   { name: "loan", page: <LoanPage />, loading: "Loading request" },
+  { name: "admin", page: <AdminPage />, loading: "Loading page" },
 ])("the $name page, before there is anything to show", ({ page, loading }) => {
   test("is loading while sign-in is being checked", () => {
     mock.auth = "loading";
@@ -153,6 +164,7 @@ describe.each([
     expect(asked("loans:myRequests")).toEqual([]);
     expect(asked("loans:incoming")).toEqual([]);
     expect(asked("loans:get")).toEqual([]);
+    expect(adminQueries()).toEqual([]);
   });
 });
 
@@ -532,5 +544,319 @@ describe("the loan page", () => {
     const { text } = render(<LoanPage />);
     expect(text).toContain("Loading request");
     expect(text).not.toContain("isn't available");
+  });
+});
+
+const admin = { ...me, _id: "u9", firstName: "Zed", role: "admin" };
+
+// A listing as an admin sees it: Ada Lovelace's drill, up.
+const adminTool = (changes: Partial<AdminTool> = {}): AdminTool => ({
+  ...tool(),
+  ownerName: "Ada Lovelace",
+  ...changes,
+});
+
+const member = (changes: Partial<AdminUser> = {}): AdminUser => ({
+  _id: "u17abc" as Id<"users">,
+  name: "Ada Lovelace",
+  firstName: "Ada",
+  role: "user",
+  trustedLender: false,
+  listingCount: 0,
+  ...changes,
+});
+
+// Logged at 10:45 UTC, which is 15:45 in Pakistan. The server's times carry a fraction.
+const entry = (changes: Partial<AuditEntry> = {}): AuditEntry => ({
+  _id: "a1" as Id<"auditLog">,
+  at: Date.UTC(2026, 11, 9, 10, 45) + 0.5,
+  actorName: "Zed Admin",
+  action: "tool.removed",
+  targetType: "tool",
+  targetId: "k2raw0id",
+  targetLabel: "Hedge trimmer",
+  reason: "Not a real tool.",
+  ...changes,
+});
+
+// The page's tab buttons, in order, and which one is open.
+const tabs = (html: string) =>
+  [...html.matchAll(/<button[^>]*role="tab"[^>]*>([^<]*)<\/button>/g)].map(
+    ([tag, name]) => ({ name, selected: tag.includes('aria-selected="true"') }),
+  );
+
+// The opening tags of the switches on the page.
+const switches = (html: string) =>
+  [...html.matchAll(/<button[^>]*role="switch"[^>]*>/g)].map(([tag]) => tag);
+
+describe("the admin page for a member who is not an admin", () => {
+  // A page that does not exist has no explanation, and gives no hint of an admin area.
+  test("says the page is not found, and nothing of why", () => {
+    const { html, text } = render(<AdminPage />);
+    expect(text).toContain("Page not found");
+    expect(text).not.toMatch(/admin|listings|loans|users|audit|forbidden|permission/i);
+    expect(html).not.toContain('role="tab"');
+    expect(html).toContain('href="/"');
+  });
+
+  test("asks no admin query at all", () => {
+    render(<AdminPage />);
+    expect(adminQueries()).toEqual([]);
+  });
+});
+
+describe("the admin page for an admin", () => {
+  beforeEach(() => {
+    mock.answers["users:me"] = admin;
+  });
+
+  test("offers the four tabs, and opens on the listings", () => {
+    const { html, text } = render(<AdminPage />);
+    expect(tabs(html)).toEqual([
+      { name: "Listings", selected: true },
+      { name: "Loans", selected: false },
+      { name: "Users", selected: false },
+      { name: "Audit log", selected: false },
+    ]);
+    expect(text).toContain("Admin");
+    expect(text).not.toContain("Page not found");
+  });
+
+  // Only the open tab is mounted, so the others do not ask the server for anything yet.
+  test("asks only for what the open tab shows", () => {
+    render(<AdminPage />);
+    expect(adminQueries()).toEqual(["admin:tools"]);
+  });
+
+  test("is a skeleton until the listings arrive", () => {
+    const { html, text } = render(<AdminPage />);
+    expect(text).toContain("Loading listings");
+    expect(html).toContain('aria-busy="true"');
+    expect(html).not.toContain("<table");
+  });
+});
+
+describe("the listings tab", () => {
+  beforeEach(() => {
+    mock.answers["users:me"] = admin;
+  });
+
+  const removed = adminTool({
+    _id: "k2" as Id<"tools">,
+    name: "Hedge trimmer",
+    ownerName: "Bo Peep",
+    ownerTrusted: false,
+    // Nothing is out on it, so its availability still says "available".
+    availability: { kind: "available" },
+    removedAt: Date.UTC(2026, 11, 8, 10, 0),
+    removedReason: "Not a real tool.",
+  });
+
+  test("shows each listing with its owner's whole name and where it stands", () => {
+    mock.answers["admin:tools"] = [
+      adminTool(),
+      adminTool({
+        _id: "k3" as Id<"tools">,
+        name: "Ladder",
+        ownerTrusted: false,
+        availability: { kind: "on_loan", until: "2026-12-12", overdue: false },
+      }),
+    ];
+    const { html, text } = render(<AdminPage />);
+    expect(text).toContain("Cordless drill");
+    expect(text).toContain("Power tools");
+    expect(text).toContain("Ada Lovelace");
+    expect(text).toContain("Trusted Lender");
+    expect(text).toContain("Available");
+    expect(text).toContain("On loan until 12 Dec");
+    expect(html).toContain('href="/tools/k17abc"');
+    expect(html).toContain('aria-label="Remove Cordless drill"');
+    expect(html).toContain('aria-label="Remove Ladder"');
+  });
+
+  // A removed listing's availability says "available" when nothing is out, so the page has to
+  // read removedAt to know it is gone.
+  test("shows a removed listing as removed, from removedAt, with when and why", () => {
+    mock.answers["admin:tools"] = [adminTool(), removed];
+    const { html, text } = render(<AdminPage />);
+    expect(html.match(/>Removed<\/span>/g)).toHaveLength(1);
+    expect(text).toContain("8 Dec 2026, 15:00");
+    expect(text).toContain("Reason: Not a real tool.");
+    // Only the listing that is up is called available.
+    expect(text.match(/Available/g)).toHaveLength(1);
+  });
+
+  test("offers Remove and a link on a listing that is up, and neither on one that is gone", () => {
+    mock.answers["admin:tools"] = [adminTool(), removed];
+    const { html } = render(<AdminPage />);
+    expect(html).toContain('aria-label="Remove Cordless drill"');
+    expect(html).toContain('href="/tools/k17abc"');
+    expect(html).not.toContain('aria-label="Remove Hedge trimmer"');
+    expect(html).not.toContain('href="/tools/k2"');
+    expect(html.match(/aria-haspopup="dialog"/g)).toHaveLength(1);
+  });
+
+  test("hides removed listings until Show removed is on", () => {
+    mock.answers["admin:tools"] = [adminTool()];
+    const { html } = render(<AdminPage />);
+    expect(asked("admin:tools")).toEqual([{ includeRemoved: false }]);
+    const [toggle] = switches(html);
+    expect(switches(html)).toHaveLength(1);
+    expect(toggle).toContain('aria-checked="false"');
+    // The visible words name the switch: the label points at it.
+    const id = /id="([^"]*)"/.exec(toggle)?.[1];
+    expect(html).toContain(`for="${id}"`);
+    expect(html).toMatch(/<label[^>]*>Show removed<\/label>/);
+  });
+
+  test("says so when no listing is up", () => {
+    mock.answers["admin:tools"] = [];
+    const { html, text } = render(<AdminPage />);
+    expect(text).toContain("No listings are up right now.");
+    expect(html).not.toContain("<table");
+  });
+});
+
+describe("the loans tab", () => {
+  test("lists every loan with both members' first names, its days and where it stands", () => {
+    mock.answers["admin:loans"] = [
+      aLoan({
+        _id: loanId("j1"),
+        status: "approved",
+        overdue: true,
+        isBorrower: false,
+      }),
+      aLoan({
+        _id: loanId("j2"),
+        toolName: "Ladder",
+        ownerFirstName: "Cy",
+        borrowerFirstName: "Di",
+        status: "returned",
+        toolRemoved: true,
+        isBorrower: false,
+      }),
+    ];
+    const { html, text } = render(<AdminLoans />);
+    expect(text).toContain("2 loans");
+    expect(text).toContain("Cordless drill Ada Bob 21 Dec 2026 to 24 Dec 2026");
+    expect(text).toContain("Approved Overdue");
+    expect(text).toContain("Ladder");
+    expect(text).toContain("Removed listing");
+    expect(text).toContain("Cy Di");
+    expect(text).toContain("Returned");
+    expect(html).toContain('href="/loans/j1"');
+    expect(html).toContain('href="/loans/j2"');
+  });
+
+  test("asks for every status until one is chosen", () => {
+    mock.answers["admin:loans"] = [];
+    const { html } = render(<AdminLoans />);
+    expect(asked("admin:loans")).toEqual([{}]);
+    expect(html).toMatch(/<label[^>]*>Status<\/label>/);
+  });
+
+  test("says so when there are no loans", () => {
+    mock.answers["admin:loans"] = [];
+    const { html, text } = render(<AdminLoans />);
+    expect(text).toContain("There are no loans yet.");
+    expect(text).toContain("0 loans");
+    expect(html).not.toContain("<table");
+  });
+
+  test("is loading until the loans arrive", () => {
+    const { text } = render(<AdminLoans />);
+    expect(text).toContain("Loading loans");
+    expect(text).not.toContain("There are no loans yet.");
+  });
+});
+
+describe("the users tab", () => {
+  test("lists each member by whole name with their role, their listings and a Trusted Lender switch", () => {
+    mock.answers["admin:users"] = [
+      member({ _id: "u9" as Id<"users">, name: "Zed Admin", role: "admin" }),
+      member({ trustedLender: true, listingCount: 2 }),
+    ];
+    const { html, text } = render(<AdminUsers />);
+    expect(text).toContain("Name Role Listings Trusted Lender");
+    expect(text).toContain("Zed Admin Admin 0");
+    expect(text).toContain("Ada Lovelace User 2");
+    const [zed, ada] = switches(html);
+    expect(switches(html)).toHaveLength(2);
+    expect(zed).toContain('aria-label="Trusted Lender: Zed Admin"');
+    expect(zed).toContain('aria-checked="false"');
+    expect(ada).toContain('aria-label="Trusted Lender: Ada Lovelace"');
+    expect(ada).toContain('aria-checked="true"');
+  });
+
+  test("shows no email", () => {
+    mock.answers["admin:users"] = [member()];
+    expect(render(<AdminUsers />).text).not.toContain("@");
+  });
+
+  test("is loading until the members arrive", () => {
+    const { text } = render(<AdminUsers />);
+    expect(text).toContain("Loading users");
+  });
+});
+
+describe("the audit log tab", () => {
+  test("shows when, who, what, to what and why, by name and not by id", () => {
+    mock.answers["admin:auditLog"] = [
+      entry(),
+      entry({
+        _id: "a2" as Id<"auditLog">,
+        actorName: "Operator",
+        action: "user.admin_granted",
+        targetType: "user",
+        targetId: "u9raw0id",
+        targetLabel: "Zed Admin",
+        reason: undefined,
+      }),
+    ];
+    const { html, text } = render(<AuditLogTable />);
+    expect(text).toContain("Time Who Action Target Reason");
+    expect(text).toContain(
+      "9 Dec 2026, 15:45 Zed Admin Listing removed Listing Hedge trimmer Not a real tool.",
+    );
+    expect(text).toContain(
+      "9 Dec 2026, 15:45 Operator Admin granted User Zed Admin",
+    );
+    // No reason is a dash for the eyes and these words for a screen reader.
+    expect(text).toContain("No reason given");
+    // The exact moment, for software; the fraction of a millisecond is dropped.
+    expect(html).toMatch(/datetime="2026-12-09T10:45:00\.000Z"/i);
+    expect(html).not.toContain("k2raw0id");
+    expect(html).not.toContain("u9raw0id");
+  });
+
+  test("keeps the order the server gave, newest first", () => {
+    mock.answers["admin:auditLog"] = [
+      entry({ targetLabel: "Newer", at: Date.UTC(2026, 11, 9, 12, 0) }),
+      entry({
+        _id: "a2" as Id<"auditLog">,
+        targetLabel: "Older",
+        at: Date.UTC(2026, 11, 8, 12, 0),
+      }),
+    ];
+    const { text } = render(<AuditLogTable />);
+    expect(text.indexOf("Newer")).toBeGreaterThan(-1);
+    expect(text.indexOf("Newer")).toBeLessThan(text.indexOf("Older"));
+  });
+
+  test("names a target that is gone as the server did", () => {
+    mock.answers["admin:auditLog"] = [entry({ targetLabel: "(deleted)" })];
+    expect(render(<AuditLogTable />).text).toContain("Listing (deleted)");
+  });
+
+  test("says so when nothing has been logged", () => {
+    mock.answers["admin:auditLog"] = [];
+    const { html, text } = render(<AuditLogTable />);
+    expect(text).toContain("Nothing has been logged yet.");
+    expect(html).not.toContain("<table");
+  });
+
+  test("is loading until the log arrives", () => {
+    const { text } = render(<AuditLogTable />);
+    expect(text).toContain("Loading the audit log");
   });
 });

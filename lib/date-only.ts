@@ -55,6 +55,15 @@ export function formatDateOnly(d: DateOnly): string {
   return short === null ? d : `${short} ${d.slice(0, 4)}`;
 }
 
+// A moment, such as when an entry was logged, written on the viewer's own clock and calendar:
+// "9 Dec 2026, 15:45". It is built from the local parts and the same month names as above, so
+// the browser's language cannot change its shape ("Sept", 12-hour time, day and month swapped).
+// `ms` is milliseconds since 1970, which is what the server stores; the fraction is ignored.
+export function formatDateTime(ms: number): string {
+  const d = new Date(ms);
+  return `${formatDateOnly(toDateOnly(d))}, ${pad(d.getHours(), 2)}:${pad(d.getMinutes(), 2)}`;
+}
+
 // "21 Dec 2026" for a single day, "21 Dec 2026 to 24 Dec 2026" for several.
 export function formatDateRange(start: DateOnly, end: DateOnly): string {
   return start === end

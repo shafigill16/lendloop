@@ -11,6 +11,7 @@ import {
   firstRequestDay,
   formatDateOnly,
   formatDateRange,
+  formatDateTime,
   fromDateOnly,
   isDayDisabled,
   requestedDays,
@@ -118,6 +119,56 @@ describe("formatDateOnly", () => {
   test("hands back text that is not a real day as it came", () => {
     expect(formatDateOnly("2026-02-30")).toBe("2026-02-30");
     expect(formatDateOnly("soon")).toBe("soon");
+  });
+});
+
+describe("formatDateTime", () => {
+  // 10:45 in UTC is 15:45 in Pakistan.
+  const moment = Date.UTC(2026, 11, 9, 10, 45);
+
+  test("writes the day and the time of day on the person's own clock", () => {
+    expect(formatDateTime(moment)).toBe("9 Dec 2026, 15:45");
+  });
+
+  // 20:30 in UTC on the 20th is half past one in the morning of the 21st in Pakistan: the day
+  // is the viewer's day too.
+  test("moves to the viewer's next day when their clock has passed midnight", () => {
+    expect(formatDateTime(Date.UTC(2026, 11, 20, 20, 30))).toBe(
+      "21 Dec 2026, 01:30",
+    );
+  });
+
+  test("pads the hour and the minute, and counts the hours to 24", () => {
+    expect(formatDateTime(new Date(2026, 0, 5, 9, 5).getTime())).toBe(
+      "5 Jan 2026, 09:05",
+    );
+    expect(formatDateTime(new Date(2026, 0, 5, 0, 0).getTime())).toBe(
+      "5 Jan 2026, 00:00",
+    );
+    expect(formatDateTime(new Date(2026, 0, 5, 23, 59).getTime())).toBe(
+      "5 Jan 2026, 23:59",
+    );
+  });
+
+  // The server's creation times carry a fraction of a millisecond.
+  test("ignores the fraction of a millisecond", () => {
+    expect(formatDateTime(moment + 0.789)).toBe("9 Dec 2026, 15:45");
+  });
+
+  test("gives each viewer their own zone", () => {
+    expect(inZone("America/Los_Angeles", () => formatDateTime(moment))).toBe(
+      "9 Dec 2026, 02:45",
+    );
+    expect(inZone("UTC", () => formatDateTime(moment))).toBe(
+      "9 Dec 2026, 10:45",
+    );
+  });
+
+  // Some locales write September as "Sept" and some put the day after the month.
+  test("words a September day the same way as every other date", () => {
+    expect(formatDateTime(new Date(2026, 8, 3, 8, 0).getTime())).toBe(
+      "3 Sep 2026, 08:00",
+    );
   });
 });
 

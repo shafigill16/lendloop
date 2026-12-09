@@ -2,7 +2,8 @@ import type { ComponentProps } from "react";
 import type { LoanStatus } from "@/convex/lib/constants";
 import { Badge } from "@/components/ui/badge";
 
-const LABELS: Record<LoanStatus, string> = {
+// Also read by the admin loans filter, so a status has one name everywhere.
+export const LOAN_STATUS_LABELS: Record<LoanStatus, string> = {
   requested: "Requested",
   approved: "Approved",
   declined: "Declined",
@@ -30,7 +31,7 @@ export function LoanStatusBadge({
 }) {
   return (
     <span className="inline-flex flex-wrap items-center gap-1.5">
-      <Badge variant={VARIANTS[status]}>{LABELS[status]}</Badge>
+      <Badge variant={VARIANTS[status]}>{LOAN_STATUS_LABELS[status]}</Badge>
       {overdue && <Badge variant="destructive">Overdue</Badge>}
     </span>
   );
