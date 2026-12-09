@@ -13,10 +13,12 @@ import type * as lib_availability from "../lib/availability.js";
 import type * as lib_constants from "../lib/constants.js";
 import type * as lib_dates from "../lib/dates.js";
 import type * as lib_errors from "../lib/errors.js";
+import type * as lib_events from "../lib/events.js";
 import type * as lib_functions from "../lib/functions.js";
 import type * as lib_limits from "../lib/limits.js";
 import type * as lib_validators from "../lib/validators.js";
 import type * as operator from "../operator.js";
+import type * as tools from "../tools.js";
 import type * as users from "../users.js";
 
 import type {
@@ -31,10 +33,12 @@ declare const fullApi: ApiFromModules<{
   "lib/constants": typeof lib_constants;
   "lib/dates": typeof lib_dates;
   "lib/errors": typeof lib_errors;
+  "lib/events": typeof lib_events;
   "lib/functions": typeof lib_functions;
   "lib/limits": typeof lib_limits;
   "lib/validators": typeof lib_validators;
   operator: typeof operator;
+  tools: typeof tools;
   users: typeof users;
 }>;
 

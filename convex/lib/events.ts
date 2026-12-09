@@ -1,0 +1,40 @@
+import type { Doc, Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
+import type { LoanEventType } from "./constants";
+
+// Who is told about each kind of event. The owner hears when someone asks to borrow and when
+// that request is called off. The borrower hears about everything the owner decides, and about
+// the listing being taken down under them.
+const RECIPIENT: Record<LoanEventType, "owner" | "borrower"> = {
+  requested: "owner",
+  approved: "borrower",
+  declined: "borrower",
+  cancelled: "owner",
+  returned: "borrower",
+  listing_removed: "borrower",
+};
+
+export function recipientRole(type: LoanEventType): "owner" | "borrower" {
+  return RECIPIENT[type];
+}
+
+// Queues one notification about a loan. It is written in the same transaction as the change
+// it reports, so a change that is rolled back never announces itself, and one that goes through
+// always does. The row waits as "pending" until it is sent.
+export async function emitLoanEvent(
+  ctx: MutationCtx,
+  type: LoanEventType,
+  loan: Doc<"loans">,
+): Promise<Id<"outbox">> {
+  const recipientId =
+    recipientRole(type) === "owner" ? loan.ownerId : loan.borrowerId;
+  return await ctx.db.insert("outbox", {
+    // The id the receiving side keeps to recognise a delivery it has already handled.
+    eventId: crypto.randomUUID(),
+    type,
+    loanId: loan._id,
+    recipientId,
+    status: "pending",
+    attempts: 0,
+  });
+}
