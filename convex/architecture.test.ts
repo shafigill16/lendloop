@@ -33,7 +33,7 @@ function stripComments(source: string): string {
 }
 
 // What is wrong in one module's text, one line per problem. `moduleName` is the path under
-// convex/ without ".ts", the way a function is named in the api ("users", "lib/x").
+// convex/ without its extension, the way a function is named in the api ("users", "lib/x").
 function findViolations(moduleName: string, source: string): string[] {
   const code = stripComments(source);
   const problems: string[] = [];
@@ -62,34 +62,136 @@ function findViolations(moduleName: string, source: string): string[] {
   return problems;
 }
 
+// What Convex takes as a module: ENTRY_POINT_EXTENSIONS in node_modules/convex/src/bundler/
+// index.ts. Compare it when Convex is upgraded.
+const MODULE_EXTENSIONS = [
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".jsx",
+];
+
+// The wrappers are made out of the raw builders here, so this is the one deployed file that
+// has to use them.
+const WRAPPER_MODULE = "lib/functions.ts";
+
+// Whether a file has to pass the scan. `path` is under convex/, written with "/". That is
+// every file Convex deploys as a module, lib/ included: a module extension, a single dot in
+// the name (which leaves out *.test.ts, *.fixtures.ts, *.config.ts and test.helpers.ts), and
+// nothing from _generated/. The bundler also skips schema.ts and names with a space; they are
+// read here anyway, which does no harm.
+function isScanned(path: string): boolean {
+  return (
+    MODULE_EXTENSIONS.some((extension) => path.endsWith(extension)) &&
+    !path.startsWith("_generated/") &&
+    path.split("/").pop()!.split(".").length === 2 &&
+    path !== WRAPPER_MODULE
+  );
+}
+
+// The path without its extension, the way the api names a module ("users", "lib/limits").
+function moduleNameOf(path: string): string {
+  return path.replace(/\.[^./]+$/, "");
+}
+
+// Every problem in some files, given as path under convex/ -> text.
+function scan(files: Record<string, string>): string[] {
+  return Object.entries(files)
+    .filter(([path]) => isScanned(path))
+    .flatMap(([path, source]) => findViolations(moduleNameOf(path), source));
+}
+
 const convexDir = fileURLToPath(new URL(".", import.meta.url));
 
-// The modules that become Convex functions. Like `convex dev`, this takes .ts files with a
-// single dot in the name, which leaves out *.test.ts, *.config.ts and test.helpers.ts. The
-// lib/ folder holds the builders themselves, and _generated/ is written by Convex.
-function functionModules(): string[] {
-  return readdirSync(convexDir, { recursive: true, encoding: "utf8" })
+function readScannedFiles(): Record<string, string> {
+  const paths = readdirSync(convexDir, { recursive: true, encoding: "utf8" })
     .map((path) => path.replaceAll("\\", "/"))
-    .filter((path) => !path.startsWith("lib/") && !path.startsWith("_generated/"))
-    .filter((path) => path.endsWith(".ts"))
-    .filter((path) => path.split("/").pop()!.split(".").length === 2)
-    .map((path) => path.slice(0, -".ts".length));
+    .filter(isScanned);
+  return Object.fromEntries(
+    paths.map((path) => [path, readFileSync(`${convexDir}${path}`, "utf8")]),
+  );
 }
 
 test("every public Convex function uses a wrapper or an internal builder", () => {
-  const problems = functionModules().flatMap((moduleName) =>
-    findViolations(
-      moduleName,
-      readFileSync(`${convexDir}${moduleName}.ts`, "utf8"),
-    ),
-  );
-  expect(problems).toEqual([]);
+  expect(scan(readScannedFiles())).toEqual([]);
 });
 
-test("the scan reads the function modules, so passing means something", () => {
-  expect(functionModules()).toEqual(
-    expect.arrayContaining(["users", "operator"]),
+test("the scan reads the deployed modules, lib/ included, so passing means something", () => {
+  const modules = Object.keys(readScannedFiles()).map(moduleNameOf);
+  expect(modules).toEqual(
+    expect.arrayContaining(["users", "operator", "lib/audit", "lib/limits"]),
   );
+  expect(modules).not.toContain("lib/functions");
+});
+
+test.each([
+  "users.ts",
+  "lib/foo.ts",
+  "lib/nested/deep.ts",
+  "mail.tsx",
+  "mail.js",
+  "mail.mjs",
+  "mail.cjs",
+  "mail.mts",
+  "mail.cts",
+  "mail.jsx",
+  // Only lib/functions.ts is exempt, not the file name.
+  "functions.ts",
+  "lib/nested/functions.ts",
+])("the scan reads %s, which Convex deploys", (path) => {
+  expect(isScanned(path)).toBe(true);
+});
+
+test.each([
+  { what: "generated code", path: "_generated/api.js" },
+  { what: "generated typings", path: "_generated/server.d.ts" },
+  { what: "a test", path: "users.test.ts" },
+  { what: "a test in lib/", path: "lib/limits.test.ts" },
+  { what: "a fixtures file", path: "lib/functions.fixtures.ts" },
+  { what: "a config file", path: "convex.config.ts" },
+  { what: "the test helpers", path: "test.helpers.ts" },
+  { what: "the wrapper module", path: "lib/functions.ts" },
+  { what: "a file Convex does not take as a module", path: "notes.md" },
+  { what: "a folder", path: "lib" },
+])("the scan leaves out $what ($path)", ({ path }) => {
+  expect(isScanned(path)).toBe(false);
+});
+
+const RAW_QUERY =
+  "export const leak = query({ args: {}, handler: async () => 1 });";
+
+test("the scan flags a raw builder in lib/, not only in the top-level modules", () => {
+  expect(scan({ "lib/foo.ts": RAW_QUERY })).toEqual([
+    expect.stringContaining("lib/foo.leak is built with raw query()"),
+  ]);
+});
+
+test("the scan flags a raw builder in a .tsx or .js module", () => {
+  expect(scan({ "mail.tsx": RAW_QUERY, "sms.js": RAW_QUERY })).toEqual([
+    expect.stringContaining("mail.leak is built with raw query()"),
+    expect.stringContaining("sms.leak is built with raw query()"),
+  ]);
+});
+
+test("the scan skips generated code, tests, fixtures and the wrapper module", () => {
+  const wrappers =
+    "export const userQuery = customQuery(query, customCtx(async () => ({})));";
+  expect(
+    scan({
+      "_generated/server.js": RAW_QUERY,
+      "users.test.ts": RAW_QUERY,
+      "lib/functions.fixtures.ts": RAW_QUERY,
+      "lib/functions.ts": wrappers,
+    }),
+  ).toEqual([]);
+  // The exemption is that one file, not the name: a copy anywhere else is scanned.
+  expect(
+    scan({ "functions.ts": wrappers, "lib/nested/functions.ts": wrappers }),
+  ).toHaveLength(2);
 });
 
 test("the scan flags a raw builder that is not on the allowlist", () => {
