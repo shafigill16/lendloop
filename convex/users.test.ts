@@ -86,13 +86,23 @@ test.each([
     claims: { name: "Grace Hopper", givenName: "Gracie" },
     expected: { name: "Grace Hopper", firstName: "Gracie" },
   },
+  // The whole name is for admins and may fall back to the start of the email. The first name is
+  // what other members see, and it is never taken from the email.
   {
     claims: { email: "linus.t@example.com" },
-    expected: { name: "linus.t", firstName: "linus.t" },
+    expected: { name: "linus.t", firstName: "Neighbour" },
   },
   {
     claims: { name: "   ", email: "grace@example.com" },
-    expected: { name: "grace", firstName: "grace" },
+    expected: { name: "grace", firstName: "Neighbour" },
+  },
+  {
+    claims: { email: "linus.t@example.com", givenName: "Linus" },
+    expected: { name: "linus.t", firstName: "Linus" },
+  },
+  {
+    claims: { givenName: "  ", name: "Grace Hopper", email: "grace@example.com" },
+    expected: { name: "Grace Hopper", firstName: "Grace" },
   },
   { claims: {}, expected: { name: "Neighbour", firstName: "Neighbour" } },
 ])("store names a user from $claims", async ({ claims, expected }) => {
@@ -152,4 +162,87 @@ test("store keeps the name and email current but never touches role or trust", a
     trustedLender: true,
   });
   expect(await t.run((ctx) => ctx.db.query("users").collect())).toHaveLength(1);
+});
+
+test("a member whose token has no name shows to others as Neighbour, never as the start of their email", async () => {
+  const t = initTest();
+  // Signed in with an email and nothing else: no name, no given name.
+  const quiet = t.withIdentity({
+    subject: "user_quiet",
+    email: "jane.doe@example.com",
+  });
+  const quietId = await quiet.mutation(api.users.store, {});
+  const bob = await signUp(t, {
+    subject: "user_bob",
+    name: "Bob Stone",
+    givenName: "Bob",
+  });
+  // The whole name is for admins; only the first name is shown to other members.
+  expect(await t.run((ctx) => ctx.db.get(quietId))).toMatchObject({
+    name: "jane.doe",
+    firstName: "Neighbour",
+  });
+
+  const drill = {
+    name: "Cordless drill",
+    category: "power-tools",
+    condition: "good",
+    description: "",
+  } as const;
+  const quietsTool = await t.run((ctx) =>
+    ctx.db.insert("tools", { ownerId: quietId, ...drill }),
+  );
+  const bobsTool = await t.run((ctx) =>
+    ctx.db.insert("tools", { ownerId: bob.userId, ...drill, name: "Ladder" }),
+  );
+  const bobAsks = await t.run((ctx) =>
+    ctx.db.insert("loans", {
+      toolId: quietsTool,
+      ownerId: quietId,
+      borrowerId: bob.userId,
+      startDate: "2026-12-11",
+      endDate: "2026-12-12",
+      status: "requested",
+    }),
+  );
+  await t.run((ctx) =>
+    ctx.db.insert("loans", {
+      toolId: bobsTool,
+      ownerId: bob.userId,
+      borrowerId: quietId,
+      startDate: "2026-12-14",
+      endDate: "2026-12-15",
+      status: "requested",
+    }),
+  );
+
+  const tools = await bob.as.query(api.tools.list, {});
+  const asked = await bob.as.query(api.loans.myRequests, {});
+  const one = await bob.as.query(api.loans.get, { loanId: bobAsks });
+  const incoming = await bob.as.query(api.loans.incoming, {});
+
+  expect(tools.map((tool) => [tool.name, tool.ownerFirstName])).toEqual([
+    ["Ladder", "Bob"],
+    ["Cordless drill", "Neighbour"],
+  ]);
+  expect(asked.map((loan) => loan.ownerFirstName)).toEqual(["Neighbour"]);
+  expect(one?.ownerFirstName).toBe("Neighbour");
+  expect(incoming.map((loan) => loan.borrowerFirstName)).toEqual(["Neighbour"]);
+  // Nothing Bob is sent carries the start of the email.
+  const seen = JSON.stringify([tools, asked, one, incoming]);
+  expect(seen).not.toMatch(/jane|doe|@/i);
+});
+
+test("signing in again replaces a first name that an earlier version took from the email", async () => {
+  const t = initTest();
+  const as = t.withIdentity({ subject: "user_grace", email: "grace@example.com" });
+  const userId = await as.mutation(api.users.store, {});
+  // The row as it was written before first names stopped coming from the email.
+  await t.run((ctx) => ctx.db.patch(userId, { firstName: "grace" }));
+
+  expect(await as.mutation(api.users.store, {})).toBe(userId);
+
+  const row = await t.run((ctx) => ctx.db.get(userId));
+  expect(row).toMatchObject({ name: "grace", firstName: "Neighbour" });
+  expect((await as.query(api.users.me, {}))?.firstName).toBe("Neighbour");
 });

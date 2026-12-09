@@ -9,10 +9,14 @@ const clean = (text: string | undefined) => text?.trim() || undefined;
 // all (when the Clerk claims are not mapped), and the account still works.
 function profileFrom(identity: UserIdentity) {
   const email = clean(identity.email);
-  const name =
-    clean(identity.name) ?? clean(email?.split("@")[0]) ?? "Neighbour";
-  // The first name is the only part of a name other members ever see.
-  const firstName = clean(identity.givenName) ?? name.split(/\s+/)[0];
+  const fullName = clean(identity.name);
+  // The whole name is for admins only, so it may fall back to the start of the email.
+  const name = fullName ?? clean(email?.split("@")[0]) ?? "Neighbour";
+  // The first name is the only part of a name other members ever see, so it never comes from
+  // the email: someone whose token carries no name shows as "Neighbour" rather than as the
+  // front of their address.
+  const firstName =
+    clean(identity.givenName) ?? fullName?.split(/\s+/)[0] ?? "Neighbour";
   return { name, firstName, email };
 }
 
