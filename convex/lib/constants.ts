@@ -65,4 +65,6 @@ export const LIMITS = {
   reasonMin: 3,
   reasonMax: 200,
   loanMaxDays: 30,
+  // How far ahead a loan may start: no later than this many days after today.
+  maxLeadDays: 365,
 } as const;

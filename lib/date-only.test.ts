@@ -4,7 +4,7 @@
 process.env.TZ = "Asia/Karachi";
 
 import { describe, expect, test } from "vitest";
-import { addDays } from "@/convex/lib/dates";
+import { addDays, checkRequestRange, todayUtc } from "@/convex/lib/dates";
 import {
   availabilityLabel,
   describeDays,
@@ -14,6 +14,7 @@ import {
   formatDateTime,
   fromDateOnly,
   isDayDisabled,
+  lastRequestDay,
   requestedDays,
   toDateOnly,
 } from "./date-only";
@@ -266,6 +267,40 @@ describe("firstRequestDay", () => {
   });
 });
 
+// A request can start up to 365 days from today, and the server counts that from the UTC day. The
+// calendar's last day is worked out the same way, so it offers the last day the server accepts and
+// not one more.
+describe("lastRequestDay", () => {
+  test("is 365 days after today in UTC, not on the borrower's own calendar", () => {
+    // 00:30 on 21 Dec in Pakistan; it is still the 20th in UTC.
+    expect(lastRequestDay(new Date(2026, 11, 21, 0, 30))).toBe("2027-12-20");
+  });
+
+  test("is the same for a borrower west of UTC in the evening", () => {
+    inZone("America/Los_Angeles", () => {
+      // 19:00 on the 20th in Los Angeles; it is already the 21st in UTC.
+      expect(lastRequestDay(new Date(Date.UTC(2026, 11, 21, 3, 0)))).toBe(
+        "2027-12-21",
+      );
+    });
+  });
+
+  test("is the last day the server accepts, whatever the hour", () => {
+    for (const now of [
+      Date.UTC(2026, 11, 20, 23, 59),
+      Date.UTC(2026, 11, 21, 0, 0),
+      Date.UTC(2026, 11, 21, 12, 0),
+      Date.UTC(2028, 1, 28, 20, 30),
+    ]) {
+      const last = lastRequestDay(new Date(now));
+      const today = todayUtc(now);
+      expect(checkRequestRange(last, last, today)).toBeNull();
+      const after = addDays(last, 1);
+      expect(checkRequestRange(after, after, today)).not.toBeNull();
+    }
+  });
+});
+
 describe("requestedDays", () => {
   test("nothing picked, nothing requested", () => {
     expect(requestedDays(undefined)).toBeNull();
@@ -292,35 +327,48 @@ describe("requestedDays", () => {
 
 describe("isDayDisabled", () => {
   const first = "2026-12-21";
+  const last = "2027-12-20";
   const on = (day: string) => fromDateOnly(day);
 
   test("days before the first day a request can start are off", () => {
-    expect(isDayDisabled(on("2026-12-20"), first, null)).toBe(true);
-    expect(isDayDisabled(on("2026-12-21"), first, null)).toBe(false);
-    expect(isDayDisabled(on("2027-06-01"), first, null)).toBe(false);
+    expect(isDayDisabled(on("2026-12-20"), first, null, last)).toBe(true);
+    expect(isDayDisabled(on("2026-12-21"), first, null, last)).toBe(false);
+    expect(isDayDisabled(on("2027-06-01"), first, null, last)).toBe(false);
+  });
+
+  test("days after the last day a request can start are off", () => {
+    expect(isDayDisabled(on("2027-12-20"), first, null, last)).toBe(false);
+    expect(isDayDisabled(on("2027-12-21"), first, null, last)).toBe(true);
+    expect(isDayDisabled(on("2028-06-01"), first, null, last)).toBe(true);
+  });
+
+  // The limit is on when a loan starts, so a loan that starts on the last day still runs its 30.
+  test("once a first day is picked, the end of the loan may fall after the last start day", () => {
+    expect(isDayDisabled(on("2028-01-18"), first, last, last)).toBe(false);
+    expect(isDayDisabled(on("2028-01-19"), first, last, last)).toBe(true);
   });
 
   test("once a first day is picked, a loan can last 30 days, counting both ends", () => {
-    expect(isDayDisabled(on("2027-01-19"), first, "2026-12-21")).toBe(false);
-    expect(isDayDisabled(on("2027-01-20"), first, "2026-12-21")).toBe(true);
+    expect(isDayDisabled(on("2027-01-19"), first, "2026-12-21", last)).toBe(false);
+    expect(isDayDisabled(on("2027-01-20"), first, "2026-12-21", last)).toBe(true);
   });
 
   test("a last day picked before the first counts the same way", () => {
     const picked = "2027-03-01";
-    expect(isDayDisabled(on(addDays(picked, -29)), first, picked)).toBe(false);
-    expect(isDayDisabled(on(addDays(picked, -30)), first, picked)).toBe(true);
+    expect(isDayDisabled(on(addDays(picked, -29)), first, picked, last)).toBe(false);
+    expect(isDayDisabled(on(addDays(picked, -30)), first, picked, last)).toBe(true);
   });
 
   test("the picked day stays on, so a one-day loan can be asked for", () => {
-    expect(isDayDisabled(on("2026-12-21"), first, "2026-12-21")).toBe(false);
+    expect(isDayDisabled(on("2026-12-21"), first, "2026-12-21", last)).toBe(false);
   });
 
   test("reads the day on the person's own calendar", () => {
     // 00:30 on the 21st in Pakistan is still the 20th in UTC.
-    expect(isDayDisabled(new Date(2026, 11, 21, 0, 30), first, null)).toBe(
+    expect(isDayDisabled(new Date(2026, 11, 21, 0, 30), first, null, last)).toBe(
       false,
     );
-    expect(isDayDisabled(new Date(2026, 11, 20, 23, 30), first, null)).toBe(
+    expect(isDayDisabled(new Date(2026, 11, 20, 23, 30), first, null, last)).toBe(
       true,
     );
   });

@@ -282,6 +282,20 @@ test("past start, end before start, over 30 days are refused", async () => {
   expect(await outbox(t)).toEqual([]);
 });
 
+test("request accepts a start up to 365 days from today and refuses a day later", async () => {
+  const { t, bob, toolId } = await board();
+  const last = addDays(TODAY, 365);
+  const tooFar = addDays(TODAY, 366);
+
+  await ask(bob, toolId, last, last);
+  const message = await expectFail(ask(bob, toolId, tooFar, tooFar), "INVALID_INPUT");
+
+  // The borrower is told why, in the date check's own words.
+  expect(message).toBe(checkRequestRange(tooFar, tooFar, TODAY));
+  expect(message).toMatch(/365 days from today/);
+  expect(await allLoans(t)).toHaveLength(1);
+});
+
 test("request accepts a loan that starts today and one of exactly 30 days", async () => {
   const { t, bob, cleo, toolId } = await board();
 

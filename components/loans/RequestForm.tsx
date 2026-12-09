@@ -15,6 +15,7 @@ import {
   firstRequestDay,
   fromDateOnly,
   isDayDisabled,
+  lastRequestDay,
   requestedDays,
   toDateOnly,
 } from "@/lib/date-only";
@@ -32,6 +33,7 @@ export function RequestForm({
   const request = useMutation(api.loans.request);
   // Fixed when the form appears. A page left open past midnight is still checked by the server.
   const [firstDay] = useState(() => firstRequestDay(new Date()));
+  const [lastDay] = useState(() => lastRequestDay(new Date()));
   const [range, setRange] = useState<DateRange | undefined>(undefined);
   const [sending, setSending] = useState(false);
 
@@ -66,7 +68,7 @@ export function RequestForm({
         resetOnSelect
         selected={range}
         onSelect={setRange}
-        disabled={(day) => isDayDisabled(day, firstDay, picked)}
+        disabled={(day) => isDayDisabled(day, firstDay, picked, lastDay)}
         defaultMonth={fromDateOnly(firstDay)}
         className="mx-auto"
       />

@@ -167,6 +167,33 @@ describe("checkRequestRange", () => {
     expect(checkRequestRange("2026-12-10", "2026-12-10", today)).toBeNull();
   });
 
+  // A booking can be made a year ahead, and no further.
+  test("allows starting 365 days from today, and refuses the day after", () => {
+    expect(checkRequestRange("2027-12-10", "2027-12-10", today)).toBeNull();
+    expect(checkRequestRange("2027-12-11", "2027-12-11", today)).toMatch(
+      /365 days from today/,
+    );
+  });
+
+  test("counts the 365 days across a leap day", () => {
+    // 2028 has a 29 February, so a year from 10 December 2027 ends on the 9th.
+    expect(checkRequestRange("2028-12-09", "2028-12-09", "2027-12-10")).toBeNull();
+    expect(checkRequestRange("2028-12-10", "2028-12-10", "2027-12-10")).toMatch(
+      /365 days/,
+    );
+  });
+
+  // The limit is on when the loan starts. A loan that starts on the last day can still run its 30.
+  test("lets a loan that starts on the last day run its full length", () => {
+    expect(checkRequestRange("2027-12-10", "2028-01-08", today)).toBeNull();
+    expect(checkRequestRange("2027-12-10", "2028-01-09", today)).toMatch(/30 days/);
+  });
+
+  test("refuses a start that is too far ahead whatever the end is", () => {
+    expect(checkRequestRange("2030-01-01", "2030-01-02", today)).toMatch(/365 days/);
+    expect(checkRequestRange("2030-01-01", "2029-12-31", today)).not.toBeNull();
+  });
+
   test("refuses text that is not a real date instead of letting it through", () => {
     expect(checkRequestRange("2027-02-30", "2027-03-02", today)).toMatch(/YYYY-MM-DD/);
     expect(checkRequestRange("2026-12-12", "someday", today)).toMatch(/YYYY-MM-DD/);

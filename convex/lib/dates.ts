@@ -63,6 +63,9 @@ export function checkRequestRange(
     return "Dates must be real calendar dates written as YYYY-MM-DD.";
   }
   if (start < today) return "Start date can't be in the past.";
+  if (start > addDays(today, LIMITS.maxLeadDays)) {
+    return `Start date can't be more than ${LIMITS.maxLeadDays} days from today.`;
+  }
   if (end < start) return "End date can't be before the start date.";
   if (daysInclusive(start, end) > LIMITS.loanMaxDays) {
     return `A loan can last at most ${LIMITS.loanMaxDays} days.`;

@@ -1,6 +1,7 @@
 import type { Availability } from "@/convex/lib/availability";
 import { LIMITS } from "@/convex/lib/constants";
 import {
+  addDays,
   daysInclusive,
   isDateOnly,
   todayUtc,
@@ -108,6 +109,12 @@ export function firstRequestDay(now: Date): DateOnly {
   return local > utc ? local : utc;
 }
 
+// The last day a request can start. The server counts the days ahead from today in UTC, so this
+// does too, wherever the borrower is: the day picker never offers a start the server would refuse.
+export function lastRequestDay(now: Date): DateOnly {
+  return addDays(todayUtc(now.getTime()), LIMITS.maxLeadDays);
+}
+
 // The days a request covers, from what the day picker holds. The picker holds only a first day
 // until a last one is picked, and that asks for the one day. null while nothing is picked.
 export function requestedDays(
@@ -121,17 +128,20 @@ export function requestedDays(
   };
 }
 
-// Whether the day picker should grey out `day`: days before `firstDay`, and, once a first day
-// is picked (`picked`), days that would make the loan longer than the limit. Both ends count,
-// in either order, so a last day chosen before the first is held to the same limit.
+// Whether the day picker should grey out `day`: days before `firstDay`, and days after `lastDay`
+// while a start is being chosen. Once a first day is picked (`picked`), the days that would make
+// the loan longer than the limit are greyed out instead. Both ends count, in either order, so a
+// last day chosen before the first is held to the same limit. `lastDay` limits only the start of a
+// loan, so a loan that starts on it may still run past it.
 export function isDayDisabled(
   day: Date,
   firstDay: DateOnly,
   picked: DateOnly | null,
+  lastDay: DateOnly,
 ): boolean {
   const label = toDateOnly(day);
   if (label < firstDay) return true;
-  if (picked === null) return false;
+  if (picked === null) return label > lastDay;
   const [from, to] = label < picked ? [label, picked] : [picked, label];
   return daysInclusive(from, to) > LIMITS.loanMaxDays;
 }
