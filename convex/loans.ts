@@ -111,7 +111,8 @@ async function loanToAct(
 }
 
 // Asks to borrow a tool for a range of days. Nothing is held for the borrower yet: the owner
-// answers, and only an approval takes the days.
+// answers, and only an approval takes the days. Days that an approved loan already holds are
+// refused straight away.
 export const request = userMutation({
   args: { toolId: v.id("tools"), startDate: v.string(), endDate: v.string() },
   handler: async (ctx, { toolId, startDate, endDate }) => {
@@ -128,17 +129,26 @@ export const request = userMutation({
       fail("INVALID_INPUT", problem);
     }
 
+    const wanted = { startDate, endDate };
+    const active = await activeLoans(ctx, tool._id);
+
     // One person does not hold the same tool twice for the same days: not as two requests, and
-    // not as a request on top of a loan that was approved and has not come back.
-    const theirs = [
-      ...(await pendingRequests(ctx, tool._id)),
-      ...(await activeLoans(ctx, tool._id)),
-    ].filter((loan) => loan.borrowerId === ctx.user._id);
-    if (theirs.some((loan) => rangesOverlap(loan, { startDate, endDate }))) {
+    // not as a request on top of a loan that was approved and has not come back. This comes
+    // first so the borrower's own loan gets the more specific message.
+    const theirs = [...(await pendingRequests(ctx, tool._id)), ...active].filter(
+      (loan) => loan.borrowerId === ctx.user._id,
+    );
+    if (theirs.some((loan) => rangesOverlap(loan, wanted))) {
       fail(
         "CONFLICT",
         "You already have a request or a loan for this tool on some of those days.",
       );
+    }
+    // Days that an approved loan has not given back are taken, whoever has them. A request that
+    // is only waiting holds nothing, so two people can still ask for the same days, and approve
+    // settles which of them gets them.
+    if (active.some((loan) => rangesOverlap(loan, wanted))) {
+      fail("CONFLICT", "Those dates are already booked.");
     }
     await enforceLimit(ctx, "requestLoan", ctx.user._id);
 

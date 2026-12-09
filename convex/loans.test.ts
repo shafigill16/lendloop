@@ -342,10 +342,55 @@ test("an approved loan of the borrower's blocks overlapping asks until it is ret
   const loanId = await ask(bob, toolId, "2026-12-11", "2026-12-13");
   await ACTIONS.approve(ada, loanId);
 
-  await expectFail(ask(bob, toolId, "2026-12-12", "2026-12-12"), "CONFLICT");
+  // Bob is told about his own loan, not only that the days are taken.
+  const message = await expectFail(
+    ask(bob, toolId, "2026-12-12", "2026-12-12"),
+    "CONFLICT",
+  );
+  expect(message).toMatch(/You already have/);
 
   await ACTIONS.markReturned(ada, loanId);
   await ask(bob, toolId, "2026-12-12", "2026-12-12");
+});
+
+test("request refuses days that another person's approved loan already covers", async () => {
+  const { t, ada, bob, cleo, toolId } = await board();
+  const fork = await insertTool(t, ada.userId, { name: "Garden fork" });
+  const bobs = await ask(bob, toolId, "2026-12-11", "2026-12-14");
+  // Bob's request is only waiting, so it holds nothing: Cleo may still ask for the same days.
+  const early = await ask(cleo, toolId, "2026-12-11", "2026-12-14");
+  await ACTIONS.cancel(cleo, early);
+  await ACTIONS.approve(ada, bobs);
+  const told = await outbox(t);
+
+  // Once it is approved the days are taken, and any shared day counts, the first and the last
+  // included.
+  const taken = [
+    ["2026-12-11", "2026-12-14"], // the same days
+    ["2026-12-14", "2026-12-16"], // shares the last day
+    ["2026-12-10", "2026-12-11"], // shares the first day
+    ["2026-12-12", "2026-12-12"], // inside
+    ["2026-12-10", "2026-12-20"], // around
+  ] as const;
+  for (const [start, end] of taken) {
+    const message = await expectFail(
+      ask(cleo, toolId, start, end),
+      "CONFLICT",
+    );
+    expect(message).toMatch(/already booked/);
+  }
+  // The refused asks left nothing behind: no loan, and the owner was told nothing.
+  expect(await allLoans(t)).toHaveLength(2);
+  expect(await outbox(t)).toEqual(told);
+
+  // The days either side, the same days on another tool, and the same days once Bob has brought
+  // the drill back, are all free.
+  await ask(cleo, toolId, TODAY, TODAY);
+  await ask(cleo, toolId, "2026-12-15", "2026-12-16");
+  await ask(cleo, fork, "2026-12-11", "2026-12-14");
+  await ACTIONS.markReturned(ada, bobs);
+  await ask(cleo, toolId, "2026-12-11", "2026-12-14");
+  expect(await allLoans(t)).toHaveLength(6);
 });
 
 test("a request that was cancelled or declined does not block asking again for the same days", async () => {
