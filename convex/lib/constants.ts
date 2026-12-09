@@ -32,12 +32,14 @@ export const CONDITION_LABELS: Record<Condition, string> = {
   worn: "Worn",
 };
 
+// A borrow request starts as "requested" and goes requested, approved, returned. It can also end
+// as "declined" (by the owner) or "cancelled" (by the borrower). "pending" is only an outbox status.
 export const LOAN_STATUSES = [
-  "pending",
+  "requested",
   "approved",
   "declined",
-  "returned",
   "cancelled",
+  "returned",
 ] as const;
 export type LoanStatus = (typeof LOAN_STATUSES)[number];
 
@@ -45,8 +47,8 @@ export const LOAN_EVENT_TYPES = [
   "requested",
   "approved",
   "declined",
-  "returned",
   "cancelled",
+  "returned",
   "listing_removed",
 ] as const;
 export type LoanEventType = (typeof LOAN_EVENT_TYPES)[number];
