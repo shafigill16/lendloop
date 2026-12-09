@@ -42,7 +42,7 @@ describe("groupLoans", () => {
     expect(ids(groups.active)).toEqual(["a"]);
   });
 
-  // Review Focus 4: history stays whole after a listing comes down.
+  // History stays whole after a listing comes down: its loans are grouped by status like any other.
   test("groups a loan on a removed listing by its status like any other", () => {
     const groups = groupLoans([
       named("a", { status: "returned", toolRemoved: true }),

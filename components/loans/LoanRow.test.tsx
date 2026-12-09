@@ -59,8 +59,8 @@ describe("LoanRow", () => {
     expect(text).toContain("Overdue");
   });
 
-  // Review Focus 4: the loan stays in the history after its listing comes down. It keeps the
-  // tool's name and says the listing is gone.
+  // The loan stays in the history after its listing comes down. It keeps the tool's name and says
+  // the listing is gone.
   test("marks a loan on a listing that was taken down, and keeps its name", () => {
     const text = textOf(row({ toolRemoved: true }));
     expect(text).toContain("Cordless drill");

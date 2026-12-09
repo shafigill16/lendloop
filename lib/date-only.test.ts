@@ -40,7 +40,8 @@ describe("time zone for these tests", () => {
 });
 
 describe("toDateOnly", () => {
-  // Review Focus 1: picking 21 Dec just after midnight must say the 21st, not the 20th.
+  // Picking 21 Dec just after midnight must say the 21st, not the 20th, although in UTC it is still
+  // the 20th.
   test("reads the day on the person's own calendar, not in UTC", () => {
     expect(toDateOnly(new Date(2026, 11, 21, 0, 30))).toBe("2026-12-21");
   });

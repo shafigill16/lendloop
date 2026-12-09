@@ -151,8 +151,8 @@ describe.each([
     expect(mock.asked).toEqual([]);
   });
 
-  // Review Focus 2. Right after sign-up users.me is null until users.store has run. The pages
-  // wait, and do not ask for anything that would be refused until then.
+  // Right after sign-up, users.me is null until users.store has run. The pages wait, and do not
+  // ask for anything that would be refused until then.
   test("is loading, not an error, right after sign-up", () => {
     mock.answers = { "users:me": null };
     const { text } = render(page);
@@ -364,7 +364,7 @@ describe("the my requests page", () => {
     expect(html).toContain('href="/loans/j57abc"');
   });
 
-  // Review Focus 4: a request on a listing that has since come down stays in the history.
+  // A request on a listing that has since come down stays in the history.
   test("keeps a request on a removed listing, and says the listing is gone", () => {
     mock.answers["loans:myRequests"] = [
       aLoan({ status: "returned", toolRemoved: true }),
