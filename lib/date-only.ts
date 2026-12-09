@@ -55,6 +55,22 @@ export function formatDateOnly(d: DateOnly): string {
   return short === null ? d : `${short} ${d.slice(0, 4)}`;
 }
 
+// "21 Dec 2026" for a single day, "21 Dec 2026 to 24 Dec 2026" for several.
+export function formatDateRange(start: DateOnly, end: DateOnly): string {
+  return start === end
+    ? formatDateOnly(start)
+    : `${formatDateOnly(start)} to ${formatDateOnly(end)}`;
+}
+
+// The range and how long it is, counting both ends: "21 Dec 2026 to 24 Dec 2026 (4 days)".
+// Without a real day at each end there is nothing to count, so only the range is written.
+export function describeDays(start: DateOnly, end: DateOnly): string {
+  const range = formatDateRange(start, end);
+  if (!isDateOnly(start) || !isDateOnly(end)) return range;
+  const count = daysInclusive(start, end);
+  return `${range} (${count} ${count === 1 ? "day" : "days"})`;
+}
+
 function formatShort(d: DateOnly): string {
   return dayAndMonth(d) ?? d;
 }

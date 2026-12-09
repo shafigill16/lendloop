@@ -7,29 +7,17 @@ import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { LIMITS } from "@/convex/lib/constants";
-import { daysInclusive } from "@/convex/lib/dates";
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
 import { messageFrom } from "@/lib/error-message";
 import {
+  describeDays,
   firstRequestDay,
-  formatDateOnly,
   fromDateOnly,
   isDayDisabled,
   requestedDays,
   toDateOnly,
 } from "@/lib/date-only";
-
-// "21 Dec 2026 (1 day)" or "21 Dec 2026 to 24 Dec 2026 (4 days)".
-function describeDays(startDate: string, endDate: string): string {
-  const count = daysInclusive(startDate, endDate);
-  const unit = count === 1 ? "day" : "days";
-  const when =
-    startDate === endDate
-      ? formatDateOnly(startDate)
-      : `${formatDateOnly(startDate)} to ${formatDateOnly(endDate)}`;
-  return `${when} (${count} ${unit})`;
-}
 
 // Asks the owner to lend the tool for a range of days. Pick the first day, then the last; a
 // first day on its own asks for just that day. The owner decides, and nothing is held until they

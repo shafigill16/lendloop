@@ -7,8 +7,10 @@ import { describe, expect, test } from "vitest";
 import { addDays } from "@/convex/lib/dates";
 import {
   availabilityLabel,
+  describeDays,
   firstRequestDay,
   formatDateOnly,
+  formatDateRange,
   fromDateOnly,
   isDayDisabled,
   requestedDays,
@@ -116,6 +118,52 @@ describe("formatDateOnly", () => {
   test("hands back text that is not a real day as it came", () => {
     expect(formatDateOnly("2026-02-30")).toBe("2026-02-30");
     expect(formatDateOnly("soon")).toBe("soon");
+  });
+});
+
+describe("formatDateRange", () => {
+  test("writes a single day once", () => {
+    expect(formatDateRange("2026-12-21", "2026-12-21")).toBe("21 Dec 2026");
+  });
+
+  test("runs from the first day to the last", () => {
+    expect(formatDateRange("2026-12-21", "2026-12-24")).toBe(
+      "21 Dec 2026 to 24 Dec 2026",
+    );
+  });
+
+  test("keeps both years across the new year", () => {
+    expect(formatDateRange("2026-12-30", "2027-01-02")).toBe(
+      "30 Dec 2026 to 2 Jan 2027",
+    );
+  });
+
+  test("hands back text that is not a real day as it came", () => {
+    expect(formatDateRange("soon", "later")).toBe("soon to later");
+  });
+});
+
+describe("describeDays", () => {
+  test("counts both ends, so one day is 1", () => {
+    expect(describeDays("2026-12-21", "2026-12-21")).toBe("21 Dec 2026 (1 day)");
+    expect(describeDays("2026-12-21", "2026-12-24")).toBe(
+      "21 Dec 2026 to 24 Dec 2026 (4 days)",
+    );
+  });
+
+  test("counts across a month end and a leap day", () => {
+    expect(describeDays("2026-12-30", "2027-01-02")).toBe(
+      "30 Dec 2026 to 2 Jan 2027 (4 days)",
+    );
+    expect(describeDays("2028-02-28", "2028-03-01")).toBe(
+      "28 Feb 2028 to 1 Mar 2028 (3 days)",
+    );
+  });
+
+  test("leaves the count off for text that is not a real day", () => {
+    expect(describeDays("2026-02-30", "2026-03-02")).toBe(
+      "2026-02-30 to 2 Mar 2026",
+    );
   });
 });
 

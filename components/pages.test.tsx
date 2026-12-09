@@ -1,6 +1,6 @@
-// The tools pages rendered on the server, in each state they can be in. Convex and the router
-// are replaced by stand-ins that answer from `mock`, so no network or browser is needed.
-// Pakistan time, UTC+5, where the day can differ from the day in UTC.
+// The pages rendered on the server, in each state they can be in: the tools pages and the loan
+// pages. Convex and the router are replaced by stand-ins that answer from `mock`, so no network
+// or browser is needed. Pakistan time, UTC+5, where the day can differ from the day in UTC.
 process.env.TZ = "Asia/Karachi";
 
 import type { ReactElement, ReactNode } from "react";
@@ -14,7 +14,7 @@ const mock = vi.hoisted(() => ({
   answers: {} as Record<string, unknown>,
   // Every query the pages asked, in order.
   asked: [] as Array<{ name: string; args: unknown }>,
-  params: { toolId: "k17abc" },
+  params: { toolId: "k17abc", loanId: "j57abc" },
   search: new URLSearchParams(),
 }));
 
@@ -54,11 +54,15 @@ vi.mock("next/navigation", () => ({
   usePathname: () => "/tools",
 }));
 
+import LoanPage from "@/app/loans/[loanId]/page";
+import IncomingPage from "@/app/me/incoming/page";
 import ListingsPage from "@/app/me/listings/page";
+import RequestsPage from "@/app/me/requests/page";
 import ToolPage from "@/app/tools/[toolId]/page";
 import ToolsPage from "@/app/tools/page";
 import type { Id } from "@/convex/_generated/dataModel";
 import type { ToolSummary } from "@/convex/tools";
+import { aLoan } from "@/components/loans/loan.fixtures";
 
 const SIGN_IN = "Sign in to lend or borrow";
 
@@ -106,7 +110,7 @@ beforeEach(() => {
   mock.auth = "ready";
   mock.answers = { "users:me": me };
   mock.asked = [];
-  mock.params = { toolId: "k17abc" };
+  mock.params = { toolId: "k17abc", loanId: "j57abc" };
   mock.search = new URLSearchParams();
 });
 
@@ -114,6 +118,13 @@ describe.each([
   { name: "tools", page: <ToolsPage />, loading: "Loading tools" },
   { name: "tool", page: <ToolPage />, loading: "Loading tool" },
   { name: "my listings", page: <ListingsPage />, loading: "Loading your listings" },
+  { name: "my requests", page: <RequestsPage />, loading: "Loading your requests" },
+  {
+    name: "incoming requests",
+    page: <IncomingPage />,
+    loading: "Loading incoming requests",
+  },
+  { name: "loan", page: <LoanPage />, loading: "Loading request" },
 ])("the $name page, before there is anything to show", ({ page, loading }) => {
   test("is loading while sign-in is being checked", () => {
     mock.auth = "loading";
@@ -139,6 +150,9 @@ describe.each([
     expect(asked("tools:list")).toEqual([]);
     expect(asked("tools:get")).toEqual([]);
     expect(asked("tools:mine")).toEqual([]);
+    expect(asked("loans:myRequests")).toEqual([]);
+    expect(asked("loans:incoming")).toEqual([]);
+    expect(asked("loans:get")).toEqual([]);
   });
 });
 
@@ -299,5 +313,224 @@ describe("the my listings page", () => {
   test("is loading until the listings arrive", () => {
     const { text } = render(<ListingsPage />);
     expect(text).toContain("Loading your listings");
+  });
+});
+
+const OWNER = { isOwner: true, isBorrower: false } as const;
+const NEITHER = { isOwner: false, isBorrower: false } as const;
+const loanId = (id: string) => id as Id<"loans">;
+
+// The headings of the lists on the page, in the order they are drawn.
+const headings = (html: string) =>
+  [...html.matchAll(/<h2[^>]*>([^<]*)<\/h2>/g)].map(([, heading]) => heading);
+
+describe("the my requests page", () => {
+  test("groups the requests under Waiting, Active and Past", () => {
+    mock.answers["loans:myRequests"] = [
+      aLoan({ _id: loanId("j1"), toolName: "Drill", status: "requested" }),
+      aLoan({ _id: loanId("j2"), toolName: "Ladder", status: "approved" }),
+      aLoan({ _id: loanId("j3"), toolName: "Saw", status: "returned" }),
+      aLoan({ _id: loanId("j4"), toolName: "Rake", status: "declined" }),
+    ];
+    const { html, text } = render(<RequestsPage />);
+    expect(headings(html)).toEqual(["Waiting", "Active", "Past"]);
+    for (const tool of ["Drill", "Ladder", "Saw", "Rake"]) {
+      expect(text).toContain(tool);
+    }
+    expect(asked("loans:myRequests")).toHaveLength(1);
+  });
+
+  test("shows each request with its lender, its days and where it stands", () => {
+    mock.answers["loans:myRequests"] = [aLoan()];
+    const { html, text } = render(<RequestsPage />);
+    expect(text).toContain("My requests");
+    expect(text).toContain("Cordless drill");
+    expect(text).toContain("Lender Ada");
+    expect(text).toContain("21 Dec 2026 to 24 Dec 2026");
+    expect(text).toContain("Requested");
+    expect(text).toContain("Cancel request");
+    expect(html).toContain('href="/loans/j57abc"');
+  });
+
+  // Review Focus 4: a request on a listing that has since come down stays in the history.
+  test("keeps a request on a removed listing, and says the listing is gone", () => {
+    mock.answers["loans:myRequests"] = [
+      aLoan({ status: "returned", toolRemoved: true }),
+    ];
+    const { text } = render(<RequestsPage />);
+    expect(text).toContain("Cordless drill");
+    expect(text).toContain("Removed listing");
+    expect(text).toContain("Past");
+  });
+
+  test("invites a first request when there are none", () => {
+    mock.answers["loans:myRequests"] = [];
+    const { html, text } = render(<RequestsPage />);
+    expect(text).toContain("You haven't asked to borrow anything yet.");
+    expect(text).toContain("Browse tools");
+    expect(html).toContain('href="/tools"');
+    expect(headings(html)).toEqual([]);
+  });
+
+  test("is loading until the requests arrive", () => {
+    const { text } = render(<RequestsPage />);
+    expect(text).toContain("Loading your requests");
+    expect(text).not.toContain("You haven't asked");
+  });
+});
+
+describe("the incoming requests page", () => {
+  test("lets the owner answer a waiting request, and shows the borrower", () => {
+    mock.answers["loans:incoming"] = [aLoan(OWNER)];
+    const { html, text } = render(<IncomingPage />);
+    expect(text).toContain("Incoming requests");
+    expect(headings(html)).toEqual(["Waiting"]);
+    expect(text).toContain("Borrower Bob");
+    expect(text).not.toContain("Ada");
+    expect(text).toContain("Approve");
+    expect(text).toContain("Decline");
+    expect(asked("loans:incoming")).toHaveLength(1);
+  });
+
+  test("groups the requests under Waiting, Active and Past", () => {
+    mock.answers["loans:incoming"] = [
+      aLoan({ ...OWNER, _id: loanId("j1"), status: "requested" }),
+      aLoan({ ...OWNER, _id: loanId("j2"), status: "approved" }),
+      aLoan({ ...OWNER, _id: loanId("j3"), status: "cancelled" }),
+    ];
+    const { html, text } = render(<IncomingPage />);
+    expect(headings(html)).toEqual(["Waiting", "Active", "Past"]);
+    // Only the loan that is out can be marked returned.
+    expect(text).toContain("Mark returned");
+    expect(html.match(/>Mark returned</g)).toHaveLength(1);
+  });
+
+  test("says so when nobody has asked", () => {
+    mock.answers["loans:incoming"] = [];
+    const { html, text } = render(<IncomingPage />);
+    expect(text).toContain("Nobody has asked to borrow your tools yet.");
+    expect(html).toContain('href="/me/listings"');
+  });
+
+  test("is loading until the requests arrive", () => {
+    const { text } = render(<IncomingPage />);
+    expect(text).toContain("Loading incoming requests");
+  });
+});
+
+describe("the loan page", () => {
+  const buttons = (html: string) =>
+    [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map(([, inner]) =>
+      inner.replace(/<[^>]*>/g, "").trim(),
+    );
+
+  test("shows the tool, the days, both people and where it stands", () => {
+    mock.answers["loans:get"] = aLoan({ status: "approved" });
+    const { text } = render(<LoanPage />);
+    expect(text).toContain("Cordless drill");
+    expect(text).toContain("21 Dec 2026 to 24 Dec 2026 (4 days)");
+    expect(text).toContain("Lender Ada");
+    expect(text).toContain("Borrower Bob (you)");
+    expect(text).toContain("Approved");
+    expect(asked("loans:get")).toEqual([{ loanId: "j57abc" }]);
+  });
+
+  test("marks the viewer as the lender when they are", () => {
+    mock.answers["loans:get"] = aLoan({ ...OWNER, status: "approved" });
+    const { text } = render(<LoanPage />);
+    expect(text).toContain("Lender Ada (you)");
+    expect(text).toContain("Borrower Bob");
+    expect(text).not.toContain("Bob (you)");
+  });
+
+  test("has a section for the automation activity, empty for now", () => {
+    mock.answers["loans:get"] = aLoan();
+    const { text } = render(<LoanPage />);
+    expect(text).toContain("Automation activity");
+    expect(text).toContain("Notifications will appear here.");
+  });
+
+  test("offers the lender Approve and Decline while the request waits", () => {
+    mock.answers["loans:get"] = aLoan(OWNER);
+    expect(buttons(render(<LoanPage />).html)).toEqual(["Approve", "Decline"]);
+  });
+
+  test("offers the borrower only Cancel request while it waits", () => {
+    mock.answers["loans:get"] = aLoan();
+    expect(buttons(render(<LoanPage />).html)).toEqual(["Cancel request"]);
+  });
+
+  test("offers the lender Mark returned once it is approved", () => {
+    mock.answers["loans:get"] = aLoan({ ...OWNER, status: "approved" });
+    expect(buttons(render(<LoanPage />).html)).toEqual(["Mark returned"]);
+  });
+
+  test("offers nobody a button once it is over", () => {
+    for (const status of ["declined", "cancelled", "returned"] as const) {
+      mock.answers["loans:get"] = aLoan({ ...OWNER, status });
+      expect(buttons(render(<LoanPage />).html)).toEqual([]);
+    }
+  });
+
+  test("offers an admin looking at someone else's loan no buttons", () => {
+    mock.answers["loans:get"] = aLoan(NEITHER);
+    const { html, text } = render(<LoanPage />);
+    expect(buttons(html)).toEqual([]);
+    expect(text).toContain("Lender Ada");
+    expect(text).toContain("Borrower Bob");
+    expect(text).not.toContain("(you)");
+  });
+
+  test("says when the loan is overdue", () => {
+    mock.answers["loans:get"] = aLoan({ status: "approved", overdue: true });
+    expect(render(<LoanPage />).text).toContain("Overdue");
+    mock.answers["loans:get"] = aLoan({ status: "approved" });
+    expect(render(<LoanPage />).text).not.toContain("Overdue");
+  });
+
+  test("links to the listing, unless it has been taken down", () => {
+    mock.answers["loans:get"] = aLoan();
+    const live = render(<LoanPage />);
+    expect(live.html).toContain('href="/tools/k17abc"');
+    expect(live.text).not.toContain("Removed listing");
+
+    mock.answers["loans:get"] = aLoan({ toolRemoved: true });
+    const removed = render(<LoanPage />);
+    expect(removed.html).not.toContain('href="/tools/k17abc"');
+    expect(removed.text).toContain("Removed listing");
+    expect(removed.text).toContain("Cordless drill");
+  });
+
+  test("goes back to the list the person works from", () => {
+    mock.answers["loans:get"] = aLoan();
+    expect(render(<LoanPage />).html).toContain('href="/me/requests"');
+    mock.answers["loans:get"] = aLoan(OWNER);
+    expect(render(<LoanPage />).html).toContain('href="/me/incoming"');
+    mock.answers["loans:get"] = aLoan(NEITHER);
+    expect(render(<LoanPage />).html).toContain('href="/admin"');
+  });
+
+  test("says the request isn't available when there is none", () => {
+    mock.answers["loans:get"] = null;
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("This request isn't available.");
+    expect(html).toContain('href="/me/requests"');
+    expect(buttons(html)).toEqual([]);
+  });
+
+  // useQuery would throw this into the page; the page reads it as a request that is not there.
+  test("says the same for an address that is not a loan id", () => {
+    mock.params = { toolId: "k17abc", loanId: "not-an-id" };
+    mock.answers["loans:get"] = new Error("Server Error");
+    const { text } = render(<LoanPage />);
+    expect(text).toContain("This request isn't available.");
+    expect(text).not.toContain("Server Error");
+    expect(asked("loans:get")).toEqual([{ loanId: "not-an-id" }]);
+  });
+
+  test("is loading until the loan arrives", () => {
+    const { text } = render(<LoanPage />);
+    expect(text).toContain("Loading request");
+    expect(text).not.toContain("isn't available");
   });
 });
