@@ -1,0 +1,269 @@
+import { v } from "convex/values";
+import type { Doc, Id } from "./_generated/dataModel";
+import type { QueryCtx } from "./_generated/server";
+import type { LoanStatus } from "./lib/constants";
+import {
+  checkRequestRange,
+  rangesOverlap,
+  todayUtc,
+  type DateOnly,
+} from "./lib/dates";
+import { fail } from "./lib/errors";
+import { emitLoanEvent } from "./lib/events";
+import { userMutation, userQuery } from "./lib/functions";
+import { enforceLimit } from "./lib/limits";
+import { activeLoans, isLive, pendingRequests } from "./tools";
+
+// What a signed-in member sees of a loan. About the two people on it, it holds a first name and
+// nothing else: no email, no surname, no id. `isOwner` and `isBorrower` say which side the viewer
+// is on, so a page can show the right buttons without knowing who anyone is.
+export type LoanView = {
+  _id: Id<"loans">;
+  toolId: Id<"tools">;
+  toolName: string;
+  // The listing has been taken down. Its loans stay in the lists so the history still makes sense.
+  toolRemoved: boolean;
+  startDate: DateOnly;
+  endDate: DateOnly;
+  status: LoanStatus;
+  // Approved, not returned, and past its last day.
+  overdue: boolean;
+  ownerFirstName: string;
+  borrowerFirstName: string;
+  isOwner: boolean;
+  isBorrower: boolean;
+  createdAt: number;
+};
+
+// A loan as `viewer` is allowed to see it. A plain function, not a Convex one, so any module can
+// call it with its own query context and every screen shows a loan the same way.
+export async function loanView(
+  ctx: QueryCtx,
+  loan: Doc<"loans">,
+  viewer: Doc<"users">,
+): Promise<LoanView> {
+  const isOwner = loan.ownerId === viewer._id;
+  const isBorrower = loan.borrowerId === viewer._id;
+  const [tool, owner, borrower] = await Promise.all([
+    ctx.db.get(loan.toolId),
+    isOwner ? viewer : ctx.db.get(loan.ownerId),
+    isBorrower ? viewer : ctx.db.get(loan.borrowerId),
+  ]);
+  return {
+    _id: loan._id,
+    toolId: loan.toolId,
+    // A listing whose row has been deleted outright reads the same as one that was taken down.
+    toolName: tool?.name ?? "Removed listing",
+    toolRemoved: tool === null || !isLive(tool),
+    startDate: loan.startDate,
+    endDate: loan.endDate,
+    status: loan.status,
+    overdue:
+      loan.status === "approved" &&
+      loan.returnedAt === undefined &&
+      loan.endDate < todayUtc(Date.now()),
+    // Someone whose row has been deleted still shows, under a neutral name, instead of breaking
+    // the page.
+    ownerFirstName: owner?.firstName ?? "Neighbour",
+    borrowerFirstName: borrower?.firstName ?? "Neighbour",
+    isOwner,
+    isBorrower,
+    createdAt: loan._creationTime,
+  };
+}
+
+// How to put it to someone whose action reaches a loan that has already moved on.
+const WHERE_IT_STANDS: Record<LoanStatus, string> = {
+  requested: "still waiting for an answer",
+  approved: "already approved",
+  declined: "already declined",
+  cancelled: "already cancelled",
+  returned: "already returned",
+};
+
+// The loan, for the one person who may act on it, while it is in the status the action needs. A
+// loan that is not there is NOT_FOUND, the wrong person is FORBIDDEN, and the wrong status is a
+// CONFLICT. The person is checked before the status, so someone with no business with a loan
+// learns nothing about where it stands.
+async function loanToAct(
+  ctx: QueryCtx,
+  user: Doc<"users">,
+  loanId: Id<"loans">,
+  as: "owner" | "borrower",
+  status: LoanStatus,
+): Promise<Doc<"loans">> {
+  const loan = await ctx.db.get(loanId);
+  if (loan === null) {
+    fail("NOT_FOUND", "That request doesn't exist any more.");
+  }
+  if ((as === "owner" ? loan.ownerId : loan.borrowerId) !== user._id) {
+    fail(
+      "FORBIDDEN",
+      as === "owner"
+        ? "Only the owner of the tool can do this."
+        : "Only the person who asked to borrow can do this.",
+    );
+  }
+  if (loan.status !== status) {
+    fail("CONFLICT", `This request is ${WHERE_IT_STANDS[loan.status]}.`);
+  }
+  return loan;
+}
+
+// Asks to borrow a tool for a range of days. Nothing is held for the borrower yet: the owner
+// answers, and only an approval takes the days.
+export const request = userMutation({
+  args: { toolId: v.id("tools"), startDate: v.string(), endDate: v.string() },
+  handler: async (ctx, { toolId, startDate, endDate }) => {
+    const tool = await ctx.db.get(toolId);
+    if (tool === null || !isLive(tool)) {
+      fail("NOT_FOUND", "That listing doesn't exist any more.");
+    }
+    if (tool.ownerId === ctx.user._id) {
+      fail("FORBIDDEN", "You can't borrow your own tool.");
+    }
+    // Calls that skip the date picker send whatever they like, so the days are checked here.
+    const problem = checkRequestRange(startDate, endDate, todayUtc(Date.now()));
+    if (problem !== null) {
+      fail("INVALID_INPUT", problem);
+    }
+
+    // One person does not hold the same tool twice for the same days: not as two requests, and
+    // not as a request on top of a loan that was approved and has not come back.
+    const theirs = [
+      ...(await pendingRequests(ctx, tool._id)),
+      ...(await activeLoans(ctx, tool._id)),
+    ].filter((loan) => loan.borrowerId === ctx.user._id);
+    if (theirs.some((loan) => rangesOverlap(loan, { startDate, endDate }))) {
+      fail(
+        "CONFLICT",
+        "You already have a request or a loan for this tool on some of those days.",
+      );
+    }
+    await enforceLimit(ctx, "requestLoan", ctx.user._id);
+
+    const loanId = await ctx.db.insert("loans", {
+      toolId: tool._id,
+      ownerId: tool.ownerId,
+      borrowerId: ctx.user._id,
+      startDate,
+      endDate,
+      status: "requested",
+    });
+    const loan = await ctx.db.get(loanId);
+    if (loan === null) {
+      throw new Error("the loan was just inserted");
+    }
+    await emitLoanEvent(ctx, "requested", loan);
+    return loanId;
+  },
+});
+
+// The borrower calls their own request off, while it is still waiting for an answer.
+export const cancel = userMutation({
+  args: { loanId: v.id("loans") },
+  handler: async (ctx, { loanId }) => {
+    const loan = await loanToAct(ctx, ctx.user, loanId, "borrower", "requested");
+    await ctx.db.patch(loan._id, { status: "cancelled" });
+    await emitLoanEvent(ctx, "cancelled", loan);
+    return null;
+  },
+});
+
+// The owner says yes. The dates must not be over, and no loan of the tool that was approved and
+// has not come back may share a day with them. The check and the write are one transaction, so
+// two requests for the same days cannot both be approved.
+export const approve = userMutation({
+  args: { loanId: v.id("loans") },
+  handler: async (ctx, { loanId }) => {
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", "requested");
+    if (loan.endDate < todayUtc(Date.now())) {
+      fail(
+        "CONFLICT",
+        "The dates on this request have passed, so it can't be approved.",
+      );
+    }
+    const clash = (await activeLoans(ctx, loan.toolId)).some((other) =>
+      rangesOverlap(other, loan),
+    );
+    if (clash) {
+      fail(
+        "CONFLICT",
+        "You've already approved a loan of this tool that overlaps these dates.",
+      );
+    }
+    await ctx.db.patch(loan._id, { status: "approved", decidedAt: Date.now() });
+    await emitLoanEvent(ctx, "approved", loan);
+    return null;
+  },
+});
+
+// The owner says no.
+export const decline = userMutation({
+  args: { loanId: v.id("loans") },
+  handler: async (ctx, { loanId }) => {
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", "requested");
+    await ctx.db.patch(loan._id, { status: "declined", decidedAt: Date.now() });
+    await emitLoanEvent(ctx, "declined", loan);
+    return null;
+  },
+});
+
+// The owner confirms the tool is back, so a borrower cannot close a loan early. This frees the
+// tool, even if its listing has been taken down since.
+export const markReturned = userMutation({
+  args: { loanId: v.id("loans") },
+  handler: async (ctx, { loanId }) => {
+    const loan = await loanToAct(ctx, ctx.user, loanId, "owner", "approved");
+    await ctx.db.patch(loan._id, { status: "returned", returnedAt: Date.now() });
+    await emitLoanEvent(ctx, "returned", loan);
+    return null;
+  },
+});
+
+// What the caller has asked to borrow, newest first.
+export const myRequests = userQuery({
+  args: {},
+  handler: async (ctx) => {
+    const loans = await ctx.db
+      .query("loans")
+      .withIndex("by_borrower", (q) => q.eq("borrowerId", ctx.user._id))
+      .order("desc")
+      .collect();
+    return await Promise.all(
+      loans.map((loan) => loanView(ctx, loan, ctx.user)),
+    );
+  },
+});
+
+// What other people have asked to borrow from the caller. Requests still waiting for an answer
+// come first, since that is where the owner has something to do. Each group is newest first.
+export const incoming = userQuery({
+  args: {},
+  handler: async (ctx) => {
+    const loans = await ctx.db
+      .query("loans")
+      .withIndex("by_owner", (q) => q.eq("ownerId", ctx.user._id))
+      .order("desc")
+      .collect();
+    const waiting = loans.filter((loan) => loan.status === "requested");
+    const settled = loans.filter((loan) => loan.status !== "requested");
+    return await Promise.all(
+      [...waiting, ...settled].map((loan) => loanView(ctx, loan, ctx.user)),
+    );
+  },
+});
+
+// One loan, for the two people on it and for an admin. Anyone else gets null, the same as for a
+// loan that does not exist, so the answer says nothing about which ids are real.
+export const get = userQuery({
+  args: { loanId: v.id("loans") },
+  handler: async (ctx, { loanId }) => {
+    const loan = await ctx.db.get(loanId);
+    if (loan === null) return null;
+    const involved =
+      loan.ownerId === ctx.user._id || loan.borrowerId === ctx.user._id;
+    if (!involved && ctx.user.role !== "admin") return null;
+    return await loanView(ctx, loan, ctx.user);
+  },
+});

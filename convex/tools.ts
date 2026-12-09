@@ -34,10 +34,12 @@ export type ToolSummary = {
   isMine: boolean;
 };
 
-const isLive = (tool: Doc<"tools">) => tool.removedAt === undefined;
+// Whether the listing is still up. Exported so loans.ts reads "removed" the same way.
+export const isLive = (tool: Doc<"tools">) => tool.removedAt === undefined;
 
 // The tool's approved loans that have not come back, which decide whether it can be borrowed.
-async function activeLoans(
+// Exported so approving a loan asks the same question as the listing's availability does.
+export async function activeLoans(
   ctx: QueryCtx,
   toolId: Id<"tools">,
 ): Promise<Doc<"loans">[]> {
@@ -51,7 +53,7 @@ async function activeLoans(
 }
 
 // Requests on the tool that are still waiting for the owner's answer.
-async function pendingRequests(
+export async function pendingRequests(
   ctx: QueryCtx,
   toolId: Id<"tools">,
 ): Promise<Doc<"loans">[]> {
