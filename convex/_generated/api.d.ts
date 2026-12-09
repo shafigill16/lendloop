@@ -17,6 +17,7 @@ import type * as lib_errors from "../lib/errors.js";
 import type * as lib_events from "../lib/events.js";
 import type * as lib_functions from "../lib/functions.js";
 import type * as lib_limits from "../lib/limits.js";
+import type * as lib_signing from "../lib/signing.js";
 import type * as lib_validators from "../lib/validators.js";
 import type * as loans from "../loans.js";
 import type * as operator from "../operator.js";
@@ -39,6 +40,7 @@ declare const fullApi: ApiFromModules<{
   "lib/events": typeof lib_events;
   "lib/functions": typeof lib_functions;
   "lib/limits": typeof lib_limits;
+  "lib/signing": typeof lib_signing;
   "lib/validators": typeof lib_validators;
   loans: typeof loans;
   operator: typeof operator;

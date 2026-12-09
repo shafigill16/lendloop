@@ -1,0 +1,26 @@
+{
+  "secret": "abababababababababababababababababababababababababababababababab",
+  "cases": [
+    {
+      "method": "POST",
+      "path": "/webhook/lendloop-loan-event",
+      "body": "{\"eventId\":\"e1\",\"template\":\"loan_approved\",\"toolName\":\"Drill\"}",
+      "timestamp": 1796860800,
+      "signature": "v1=3b4622ea2661bf56cb849c5eee6471c97706cfadaa11b1df708c04c5eb5f3f30"
+    },
+    {
+      "method": "GET",
+      "path": "/automation/overdue",
+      "body": "",
+      "timestamp": 1796860800,
+      "signature": "v1=5a77b3d6ff65a03ecfe31990fe1d6f883571d85c396e15e4f705e0e61bd62e24"
+    },
+    {
+      "method": "POST",
+      "path": "/automation/results",
+      "body": "{\"toolName\":\"Café drill ü\"}",
+      "timestamp": 1796860800,
+      "signature": "v1=16682e149475f4173393c636b79375c94ec9a063239a9c57935ca16eb4729807"
+    }
+  ]
+}
