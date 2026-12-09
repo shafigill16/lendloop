@@ -59,7 +59,7 @@ function PublicTools() {
   if (tools.length === 0) {
     return (
       <p className="rounded-xl border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-        No tools listed yet.
+        No tools available to borrow right now.
       </p>
     );
   }
@@ -70,7 +70,8 @@ function PublicTools() {
         <li key={tool._id}>
           <Card>
             <CardHeader>
-              <CardTitle className="wrap-break-word">{tool.name}</CardTitle>
+              {/* wrap-anywhere, not wrap-break-word: only it lets a long unbroken name shrink the card */}
+              <CardTitle className="wrap-anywhere">{tool.name}</CardTitle>
               <Badge variant="secondary">{CATEGORY_LABELS[tool.category]}</Badge>
             </CardHeader>
           </Card>

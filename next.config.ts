@@ -17,6 +17,8 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   /* config options here */
+  // Leave out the X-Powered-By header, which names the framework.
+  poweredByHeader: false,
   turbopack: {
     rules: {
       "*.css": {
