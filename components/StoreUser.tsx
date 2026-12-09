@@ -10,6 +10,29 @@ import {
 import { toast } from "sonner";
 import { api } from "@/convex/_generated/api";
 
+// The one message for a users.store that failed, kept under a fixed id so a second failure takes
+// its place instead of stacking another.
+export const STORE_FAILED_TOAST_ID = "store-user-failed";
+
+// Runs users.store and says so if it did not work. Until the person's row exists every page stays
+// on its loading state, so the message does not time out: a message that faded away would leave
+// them looking at grey bars with no word about why. What went wrong goes to the console, not to
+// the person. A later success takes the message down.
+export async function storeAccount(
+  store: () => Promise<unknown>,
+): Promise<void> {
+  try {
+    await store();
+    toast.dismiss(STORE_FAILED_TOAST_ID);
+  } catch (error) {
+    console.error("users.store failed", error);
+    toast.error(
+      "We couldn't finish setting up your account. Please refresh the page.",
+      { id: STORE_FAILED_TOAST_ID, duration: Infinity },
+    );
+  }
+}
+
 // Runs once each time someone signs in: creates their row the first time, and keeps their
 // name and email in step with their sign-in token after that.
 function StoreOnSignIn() {
@@ -20,12 +43,7 @@ function StoreOnSignIn() {
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    store().catch((error: unknown) => {
-      console.error("users.store failed", error);
-      toast.error(
-        "We couldn't finish setting up your account. Please refresh the page.",
-      );
-    });
+    void storeAccount(store);
   }, [store]);
 
   return null;
