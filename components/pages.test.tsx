@@ -233,6 +233,28 @@ describe("the tool page", () => {
     expect(asked("tools:get")).toEqual([{ toolId: "k17abc" }]);
   });
 
+  // The server counts days in UTC, and someone far from it could otherwise read a date as their
+  // own. The line sits with the calendar, before the button that sends the request.
+  test("says the dates are in UTC, beside the calendar", () => {
+    mock.answers["tools:get"] = tool();
+    const { html, text } = render(<ToolPage />);
+    expect(text).toContain("Dates are in UTC.");
+    expect(html.indexOf("Dates are in UTC.")).toBeGreaterThan(
+      html.indexOf('data-slot="calendar"'),
+    );
+    expect(html.indexOf("Dates are in UTC.")).toBeLessThan(
+      html.indexOf("Send request"),
+    );
+  });
+
+  test("tells the borrower how far ahead and for how long they can ask", () => {
+    mock.answers["tools:get"] = tool();
+    const { text } = render(<ToolPage />);
+    expect(text).toContain("up to 30 days");
+    expect(text).toContain("up to 365 days from today");
+    expect(text).toContain("Ada decides");
+  });
+
   test("shows the owner their own listing instead of the form", () => {
     mock.answers["tools:get"] = tool({ isMine: true });
     const { text } = render(<ToolPage />);

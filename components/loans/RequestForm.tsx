@@ -72,6 +72,10 @@ export function RequestForm({
         defaultMonth={fromDateOnly(firstDay)}
         className="mx-auto"
       />
+      {/* The server counts days in UTC, so a date picked here is read as that day in UTC. */}
+      <p className="text-center text-xs text-muted-foreground">
+        Dates are in UTC.
+      </p>
       <p role="status" className="text-sm">
         {days === null ? (
           "Pick the first day you need it."
@@ -93,8 +97,9 @@ export function RequestForm({
         {sending ? "Sending..." : "Send request"}
       </Button>
       <p className="text-xs text-muted-foreground">
-        A loan can last up to {LIMITS.loanMaxDays} days. {ownerFirstName} decides:
-        nothing is booked until they approve.
+        A loan can last up to {LIMITS.loanMaxDays} days and can start up to{" "}
+        {LIMITS.maxLeadDays} days from today. {ownerFirstName} decides: nothing is
+        booked until they approve.
       </p>
     </form>
   );
