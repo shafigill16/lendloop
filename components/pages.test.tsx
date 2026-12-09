@@ -407,7 +407,7 @@ describe("the incoming requests page", () => {
   test("groups the requests under Waiting, Active and Past", () => {
     mock.answers["loans:incoming"] = [
       aLoan({ ...OWNER, _id: loanId("j1"), status: "requested" }),
-      aLoan({ ...OWNER, _id: loanId("j2"), status: "approved" }),
+      aLoan({ ...OWNER, _id: loanId("j2"), status: "approved", started: true }),
       aLoan({ ...OWNER, _id: loanId("j3"), status: "cancelled" }),
     ];
     const { html, text } = render(<IncomingPage />);
@@ -472,9 +472,22 @@ describe("the loan page", () => {
     expect(buttons(render(<LoanPage />).html)).toEqual(["Cancel request"]);
   });
 
-  test("offers the lender Mark returned once it is approved", () => {
+  test("offers the lender Call off until the loan starts, and Mark returned from then on", () => {
     mock.answers["loans:get"] = aLoan({ ...OWNER, status: "approved" });
+    expect(buttons(render(<LoanPage />).html)).toEqual(["Call off"]);
+    mock.answers["loans:get"] = aLoan({
+      ...OWNER,
+      status: "approved",
+      started: true,
+    });
     expect(buttons(render(<LoanPage />).html)).toEqual(["Mark returned"]);
+  });
+
+  test("offers the borrower Cancel booking until the loan starts, and nothing from then on", () => {
+    mock.answers["loans:get"] = aLoan({ status: "approved" });
+    expect(buttons(render(<LoanPage />).html)).toEqual(["Cancel booking"]);
+    mock.answers["loans:get"] = aLoan({ status: "approved", started: true });
+    expect(buttons(render(<LoanPage />).html)).toEqual([]);
   });
 
   test("offers nobody a button once it is over", () => {
@@ -494,9 +507,13 @@ describe("the loan page", () => {
   });
 
   test("says when the loan is overdue", () => {
-    mock.answers["loans:get"] = aLoan({ status: "approved", overdue: true });
+    mock.answers["loans:get"] = aLoan({
+      status: "approved",
+      started: true,
+      overdue: true,
+    });
     expect(render(<LoanPage />).text).toContain("Overdue");
-    mock.answers["loans:get"] = aLoan({ status: "approved" });
+    mock.answers["loans:get"] = aLoan({ status: "approved", started: true });
     expect(render(<LoanPage />).text).not.toContain("Overdue");
   });
 

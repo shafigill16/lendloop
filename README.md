@@ -4,8 +4,9 @@ Borrow what you need. Lend what you don't.
 
 LendLoop is a neighbourhood tool-lending board. Neighbours list the tools they are happy to lend, and
 others sign in to ask for them on the dates they need, for up to 30 days. The owner approves or
-declines each request and marks the tool returned. It is built with the Next.js App Router, Clerk for
-sign-in and Convex for the backend and data. n8n automation is coming.
+declines each request and marks the tool returned. Until the first day, either side can still call an
+approved booking off. It is built with the Next.js App Router, Clerk for sign-in and Convex for the
+backend and data. n8n automation is coming.
 
 This is a short README. The full one comes later.
 

@@ -73,7 +73,19 @@ describe("LoanRow", () => {
     expect(waiting).toContain("Approve");
     expect(waiting).toContain("Decline");
     expect(row({ status: "returned", ...OWNER })).not.toContain("<button");
-    expect(row({ status: "approved" })).not.toContain("<button");
+    // Out already: the borrower has nothing to press, and the owner has Mark returned.
+    expect(row({ status: "approved", started: true })).not.toContain("<button");
+    expect(textOf(row({ status: "approved", started: true, ...OWNER }))).toContain(
+      "Mark returned",
+    );
+  });
+
+  // Until its first day an approved loan is a booking that either side can still end.
+  test("shows each side the way out of a booking that has not started", () => {
+    expect(textOf(row({ status: "approved" }))).toContain("Cancel booking");
+    const owner = textOf(row({ status: "approved", ...OWNER }));
+    expect(owner).toContain("Call off");
+    expect(owner).not.toContain("Mark returned");
   });
 
   // A 60-character name with no spaces is clipped unless the title may break anywhere.
