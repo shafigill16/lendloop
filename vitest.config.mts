@@ -20,6 +20,15 @@ export default defineConfig({
           environment: "node",
         },
       },
+      {
+        // The setup script for n8n, the check on its exported workflows, and the tests of the
+        // workflows themselves. They run in plain Node.
+        test: {
+          name: "tools",
+          include: ["scripts/**/*.test.mjs", "n8n/**/*.test.ts"],
+          environment: "node",
+        },
+      },
     ],
   },
 });

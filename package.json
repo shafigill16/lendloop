@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "check:n8n": "node scripts/check-n8n-exports.mjs"
   },
   "dependencies": {
     "@clerk/nextjs": "^7.12.4",

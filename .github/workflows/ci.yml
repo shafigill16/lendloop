@@ -31,6 +31,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      # The committed n8n workflows hold no secret, no personal address and no pinned test data.
+      - run: node scripts/check-n8n-exports.mjs
 
   gitleaks:
     name: Secret scan
