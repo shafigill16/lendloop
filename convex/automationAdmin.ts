@@ -129,8 +129,8 @@ async function toolNameOf(ctx: QueryCtx, row: Doc<"outbox">): Promise<string> {
 }
 
 // The emails that were handed to n8n and that n8n then reported it could not send, with the error it
-// gave. A row an admin has sent again is waiting and not delivered, so the failure of its earlier
-// try is not counted until the row is delivered again.
+// gave. Only a delivered row counts: one that is waiting is still being tried, so a failure on file
+// for it is not the last word on the email.
 async function emailsN8nCouldNotSend(
   ctx: QueryCtx,
 ): Promise<Array<{ row: Doc<"outbox">; error: string }>> {
@@ -229,26 +229,33 @@ export const health = adminQuery({
 
 // ---- sending an email again -------------------------------------------------------------
 
-// Whether an admin can send a row again. Three kinds can be: one that failed every try, one that
-// the day's limit turned away, and one that was handed to n8n and that n8n then could not send.
-// Any other is waiting, on its way, fine, or was left unsent for a reason that sending it again
-// would not change: a demo account, or no address.
-async function canSendAgain(
+// What n8n reported about the email of a row: the one record there is to an email, or null when it
+// has not reported.
+function resultOf(
   ctx: QueryCtx,
   row: Doc<"outbox">,
-): Promise<boolean> {
+): Promise<Doc<"automationEvents"> | null> {
+  return ctx.db
+    .query("automationEvents")
+    .withIndex("by_key", (q) => q.eq("key", notificationKey(row.eventId)))
+    .unique();
+}
+
+// Whether an admin can send a row again, given what n8n reported about its email. Three kinds can
+// be: one that failed every try, one that the day's limit turned away, and one that was handed to
+// n8n and that n8n then could not send. Any other is waiting, on its way, fine, or was left unsent
+// for a reason that sending it again would not change: a demo account, or no address.
+function canSendAgain(
+  row: Doc<"outbox">,
+  result: Doc<"automationEvents"> | null,
+): boolean {
   switch (row.status) {
     case "failed":
       return true;
     case "skipped":
       return row.skipReason === "daily_limit";
-    case "delivered": {
-      const result = await ctx.db
-        .query("automationEvents")
-        .withIndex("by_key", (q) => q.eq("key", notificationKey(row.eventId)))
-        .unique();
+    case "delivered":
       return result?.outcome === "failed";
-    }
     default:
       return false;
   }
@@ -267,8 +274,11 @@ function auditTarget(row: Doc<"outbox">) {
 // turned away by the day's limit again. The error it had goes, and `retries` counts the times it
 // has been sent again, which is what makes the email service treat each as a send of its own. The
 // time of the next try is now, so the sweep does not take the row up as lost until it has had its
-// 15 minutes like any other. An email that is not one of the three kinds `canSendAgain` allows is
-// a CONFLICT.
+// 15 minutes like any other. The failure n8n reported for the earlier try goes too: n8n takes the
+// new request at once, so the row is delivered again within a moment, and a failure still on file
+// would read as the new try's, and list the email for an admin to send a third time, until n8n
+// reports. n8n's report of the new try is then a record of its own. A report that says sent is not
+// touched. An email that is not one of the three kinds `canSendAgain` allows is a CONFLICT.
 export const retry = adminMutation({
   args: { outboxId: v.id("outbox") },
   handler: async (ctx, { outboxId }): Promise<null> => {
@@ -276,12 +286,14 @@ export const retry = adminMutation({
     if (row === null) {
       fail("NOT_FOUND", "That email doesn't exist any more.");
     }
-    if (!(await canSendAgain(ctx, row))) {
+    const result = await resultOf(ctx, row);
+    if (!canSendAgain(row, result)) {
       fail(
         "CONFLICT",
         "Only an email that failed, or that the daily limit turned away, can be sent again.",
       );
     }
+    if (result?.outcome === "failed") await ctx.db.delete(result._id);
     await ctx.db.patch(row._id, {
       status: "pending",
       attempts: 0,

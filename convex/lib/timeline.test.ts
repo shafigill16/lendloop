@@ -236,9 +236,10 @@ test("a person who cannot be found is called Neighbour", () => {
 
 // ---- what decides a line ----------------------------------------------------------------
 
-// An admin sending a row again puts it back to pending, and the result of the earlier try stays in
-// the records. It says nothing about the new try, so it is not read until the row has been
-// delivered again.
+// A row that is waiting again is still being tried, and a result on file for it is from an earlier
+// try (sending an email again deletes a failure, but a report that it was sent stays, and a report
+// can arrive late). It says nothing about the new try, so it is not read until the row has been
+// delivered.
 test.each(["sent", "failed"] as const)(
   "a row that is waiting again does not show the earlier result: %s",
   (result) => {

@@ -51,8 +51,8 @@ function skippedText(
 }
 
 // The line for one row, as it stands now. What n8n reported decides it only once the row has been
-// delivered: an admin who sends an email again puts the row back to pending, and the result of the
-// earlier try, which stays on record, says nothing about the new one.
+// delivered: a row that is waiting is still being tried, so a result on file for it is from an
+// earlier try and says nothing about the new one.
 function rowEntry(
   row: Doc<"outbox">,
   result: Doc<"automationEvents"> | undefined,

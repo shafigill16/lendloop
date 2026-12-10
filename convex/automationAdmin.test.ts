@@ -8,8 +8,9 @@ import type { TimelineEntry } from "./lib/timeline";
 import { initTest } from "./test.setup";
 import { expectFail, makeAdmin, signUp, type Tester } from "./test.helpers";
 
-// What the app and its admins see of the automation: a loan's timeline, the health of the whole
-// link to n8n, and the two controls an admin has. The signed endpoints n8n calls back on are in
+// What the app and its admins see of the automation (automationAdmin.ts): a loan's timeline, the
+// health of the whole link to n8n, and the two controls an admin has, with the request that runs the
+// reminders (`triggerReminders`, in automation.ts). The signed endpoints n8n calls back on are in
 // http.test.ts, and sending the outbox is in outbox.test.ts.
 
 // Every test starts at noon UTC on 10 December 2026, with every clock frozen. Time moves only when
@@ -130,6 +131,17 @@ const ask = (
 ) => bob.as.mutation(api.loans.request, { toolId, startDate, endDate });
 
 const outbox = (t: Tester) => t.run((ctx) => ctx.db.query("outbox").collect());
+// Every report of how an email or a reminder went, and the reports there are about one email: none
+// yet, or the one there can be.
+const allResults = (t: Tester) =>
+  t.run((ctx) => ctx.db.query("automationEvents").collect());
+const resultsFor = (t: Tester, row: Doc<"outbox">) =>
+  t.run((ctx) =>
+    ctx.db
+      .query("automationEvents")
+      .withIndex("by_key", (q) => q.eq("key", `notification:${row.eventId}`))
+      .collect(),
+  );
 const failures = (t: Tester) =>
   t.run((ctx) => ctx.db.query("automationFailures").collect());
 const auditRows = (t: Tester) =>
@@ -777,6 +789,19 @@ async function anEmailThatCouldNotBeSent() {
   return { ...scene, row };
 }
 
+// The day's emails were used up when the request email came to be sent, so it was turned away.
+async function anEmailTheLimitTurnedAway() {
+  const scene = await board();
+  await scene.t.run((ctx) =>
+    ctx.db.insert("emailDays", { day: TODAY, count: EMAIL_DAILY_CAP }),
+  );
+  await ask(scene.bob, scene.toolId);
+  await settle(scene.t);
+  const row = await theRow(scene.t);
+  expect(row).toMatchObject({ status: "skipped", skipReason: "daily_limit" });
+  return { ...scene, row };
+}
+
 const sentBody = (call: number): Record<string, unknown> =>
   JSON.parse(String(fetchMock.mock.calls[call][1].body));
 
@@ -888,21 +913,118 @@ test("an admin sends an email that n8n could not send again", async () => {
   expect(delivered).toMatchObject({ status: "delivered", attempts: 1 });
   expect(delivered.deliveredAt).toEqual(expect.any(Number));
   expect(await emailsOn(t, TODAY)).toBe(2);
+});
 
-  // n8n reports the new send, and the email is no longer a problem.
+// The report of the earlier try goes when the email is sent again. Left on file, it would still be
+// there when the row is delivered again, which is at once (n8n takes the request and answers 202), and
+// for the seconds before n8n reports the new try the email would read as a failure again, with a
+// button to send it a third time.
+test("an email sent again has no old failure on file, so it reads as handed over until n8n reports", async () => {
+  const { t, ada, root, row } = await anEmailThatCouldNotBeSent();
+  expect(await resultsFor(t, row)).toEqual([
+    expect.objectContaining({ outcome: "failed", error: "Resend refused it" }),
+  ]);
+  fetchMock.mockImplementation(answer(202));
+
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+
+  // The failure goes with the retry itself, not only when the new try is made.
+  expect(await resultsFor(t, row)).toEqual([]);
+  await settle(t);
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(await rowFor(t, row._id)).toMatchObject({ status: "delivered", attempts: 1 });
+  expect(await resultsFor(t, row)).toEqual([]);
+  expect((await health(root.as)).failed).toEqual([]);
+  expect(
+    texts(await ada.as.query(api.automationAdmin.timeline, { loanId: row.loanId! })),
+  ).toEqual(["Request email to Ada handed to the automation"]);
+});
+
+test("n8n's report of the new send is a record of its own, and the one on file", async () => {
+  const { t, ada, root, row } = await anEmailThatCouldNotBeSent();
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+  await settle(t);
+
   await reportResult(t, row.eventId, "sent");
+
+  expect(await resultsFor(t, row)).toEqual([
+    expect.objectContaining({ outcome: "sent", outboxId: row._id }),
+  ]);
+  expect(
+    texts(await ada.as.query(api.automationAdmin.timeline, { loanId: row.loanId! })),
+  ).toEqual(["Request email sent to Ada"]);
   expect((await health(root.as)).failed).toEqual([]);
 });
 
-test("an admin sends an email that the day's limit turned away again, once there is room", async () => {
-  const { t, bob, root, toolId } = await board();
-  await t.run((ctx) =>
-    ctx.db.insert("emailDays", { day: TODAY, count: EMAIL_DAILY_CAP }),
-  );
-  await ask(bob, toolId);
+test("if the new send fails too, its failure is the one on file, with its own error", async () => {
+  const { t, ada, root, row } = await anEmailThatCouldNotBeSent();
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
   await settle(t);
-  const row = await theRow(t);
-  expect(row).toMatchObject({ status: "skipped", skipReason: "daily_limit" });
+
+  await reportResult(t, row.eventId, "failed", "Resend refused it again");
+
+  expect(await resultsFor(t, row)).toEqual([
+    expect.objectContaining({ outcome: "failed", error: "Resend refused it again" }),
+  ]);
+  expect((await health(root.as)).failed).toEqual([
+    expect.objectContaining({ outboxId: row._id, lastError: "Resend refused it again" }),
+  ]);
+  expect(
+    texts(await ada.as.query(api.automationAdmin.timeline, { loanId: row.loanId! })),
+  ).toEqual(["Request email to Ada couldn't be sent"]);
+});
+
+// An email that has no failure on file has nothing of its own to clear, so sending it again must not
+// touch the results of any other email, or of a reminder.
+test.each([
+  { what: "an email that failed outright", setup: aFailedEmail },
+  { what: "an email the day's limit turned away", setup: anEmailTheLimitTurnedAway },
+])("$what is sent again, and no result is deleted", async ({ setup }) => {
+  const { t, bob, root, row } = await setup();
+  const about = { loanId: row.loanId, toolId: row.toolId };
+  const failedOther = await addRow(t, bob.userId, about);
+  await reportResult(t, failedOther.eventId, "failed", "Resend refused it");
+  const sentOther = await addRow(t, bob.userId, about);
+  await reportResult(t, sentOther.eventId, "sent");
+  await reportReminder(t, row.loanId!, "failed");
+  const before = await allResults(t);
+  expect(before).toHaveLength(3);
+  expect(await resultsFor(t, row)).toEqual([]);
+
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+
+  expect(await rowFor(t, row._id)).toMatchObject({
+    status: "pending",
+    attempts: 0,
+    retries: 1,
+  });
+  expect(await allResults(t)).toEqual(before);
+});
+
+// The reports n8n makes about a try that timed out here are on file for a row that failed outright.
+test("sending an email again deletes the failure on file for it, even when the row failed outright", async () => {
+  const { t, root, row } = await aFailedEmail();
+  await reportResult(t, row.eventId, "failed", "Resend refused it");
+
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+
+  expect(await resultsFor(t, row)).toEqual([]);
+});
+
+test("a report that the email was sent is not deleted when it is sent again", async () => {
+  const { t, root, row } = await aFailedEmail();
+  await reportResult(t, row.eventId, "sent");
+
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+
+  expect(await resultsFor(t, row)).toEqual([
+    expect.objectContaining({ outcome: "sent" }),
+  ]);
+});
+
+test("an admin sends an email that the day's limit turned away again, once there is room", async () => {
+  const { t, root, row } = await anEmailTheLimitTurnedAway();
   expect((await health(root.as)).failed).toEqual([
     expect.objectContaining({ outboxId: row._id, lastError: "daily limit reached" }),
   ]);
