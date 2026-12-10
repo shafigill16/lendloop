@@ -6,6 +6,7 @@ import { LIMITS } from "@/convex/lib/constants";
 import {
   cleanReason,
   RemoveListingForm,
+  removalNotice,
   submitRemoval,
 } from "./AdminListings";
 
@@ -124,5 +125,48 @@ describe("RemoveListingForm", () => {
 
   test("shows no error before anything has been sent", () => {
     expect(form()).not.toContain('role="alert"');
+  });
+
+  // The reason is not for the audit log alone: the email that tells the owner the listing is down
+  // carries it, as the admin wrote it. So the admin is told that where they write it.
+  test("says where the reason goes: the audit log, and an email to the listing's owner", () => {
+    const html = form();
+    expect(html).toContain(
+      "It goes in the audit log and is sent to the listing&#x27;s owner in an email.",
+    );
+    // The limits are still said in front of it.
+    expect(html).toContain("3 to 200 characters. It goes in the audit log");
+  });
+});
+
+// What the dialog says before the listing is taken down. The owner is emailed, with the reason, so
+// that is said here too, next to what else happens.
+describe("removalNotice", () => {
+  const notice = removalNotice("Cordless drill", "Ada Lovelace");
+
+  test("says the listing comes down for everyone, its owner included", () => {
+    expect(notice).toContain(
+      "Cordless drill will come down for everyone, Ada Lovelace included.",
+    );
+  });
+
+  test("says the owner is emailed about it, with the reason that is given", () => {
+    expect(notice).toContain("Ada Lovelace is emailed about it, with the reason you give.");
+  });
+
+  test("still says what happens to the requests and the loans, and that it is final", () => {
+    expect(notice).toContain(
+      "Requests still waiting on it are called off, and the people who asked are told.",
+    );
+    expect(notice).toContain(
+      "A loan that is already out stays as it is, so it can still be marked returned.",
+    );
+    expect(notice).toContain("This can't be undone.");
+  });
+
+  test("names the listing and the owner as they are given, whatever they hold", () => {
+    expect(removalNotice("Drill <b>2</b>", "O'Neil & Sons")).toContain(
+      "Drill <b>2</b> will come down for everyone, O'Neil & Sons included.",
+    );
   });
 });

@@ -1,6 +1,12 @@
 "use client";
 
-import { useState, type ComponentProps, type ReactNode } from "react";
+import {
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { useMutation, useQuery } from "convex/react";
 import { InfoIcon, PauseIcon, type LucideIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -11,6 +17,7 @@ import type {
   FailedEmail,
   WorkflowError,
 } from "@/convex/automationAdmin";
+import { AWAITING_REPORT_MS } from "@/convex/lib/constants";
 import { EmptyState, TableSkeleton } from "@/components/admin/TableStates";
 import { TimeAgo } from "@/components/TimeAgo";
 import { Button } from "@/components/ui/button";
@@ -23,11 +30,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { messageFrom } from "@/lib/error-message";
-import { AGO_REFRESH_MS, formatAgo } from "@/lib/time-ago";
+import { AGO_REFRESH_MS } from "@/lib/time-ago";
 import { useNow } from "@/lib/use-now";
 
 // A button for a call to the server. While the call is out it is off and says what is going on, so
-// it cannot be pressed twice.
+// it cannot be pressed twice. It is also off when the page says so, with a `disabled` of its own:
+// either is enough, and neither undoes the other.
 export function BusyButton({
   busy,
   busyLabel,
@@ -35,45 +43,52 @@ export function BusyButton({
   ...props
 }: ComponentProps<typeof Button> & { busy: boolean; busyLabel: string }) {
   return (
-    <Button type="button" {...props} disabled={busy}>
+    <Button type="button" {...props} disabled={busy || props.disabled}>
       {busy ? busyLabel : children}
     </Button>
   );
 }
 
 // Does a call to the server, then says how it went in a toast: `done` when it worked, and the
-// server's own words when it refused. It always finishes, so the button can always come back.
+// server's own words when it refused. It always finishes, so the button can always come back. True
+// when the call worked.
 async function withToast(
   call: () => Promise<unknown>,
   done: string,
-): Promise<void> {
+): Promise<boolean> {
   try {
     await call();
     toast.success(done);
+    return true;
   } catch (err) {
     toast.error(messageFrom(err));
+    return false;
   }
 }
 
 // The server call behind a Retry button, as useMutation hands it out.
 type RetryCall = (args: { outboxId: Id<"outbox"> }) => Promise<unknown>;
 
-// Sends one email again. The server refuses an email that is no longer one to send again, for
-// instance one that another admin sent a moment ago, and its words are shown.
+// Sends one email again, and says whether that worked. The server refuses an email that is no longer
+// one to send again, for instance one that another admin sent a moment ago, and its words are
+// shown. When it worked the email leaves the list, and the caller puts focus somewhere that stays.
 export function runRetry(
   retry: RetryCall,
   outboxId: Id<"outbox">,
-): Promise<void> {
+): Promise<boolean> {
   return withToast(() => retry({ outboxId }), "Queued again.");
 }
 
 // Asks for the overdue reminders to be sent now. The server allows an admin a few runs an hour.
 // The call only starts the run; its results turn up in the lists a moment later.
-export function runRemindersNow(start: () => Promise<unknown>): Promise<void> {
-  return withToast(start, "Reminders started. Results show here in a minute.");
+export async function runRemindersNow(
+  start: () => Promise<unknown>,
+): Promise<void> {
+  await withToast(start, "Reminders started. Results show here in a minute.");
 }
 
-// A calm line above the rest, for something an admin should know: nothing is lost, it waits.
+// A calm line above the rest, for something an admin should know. It is information, not an alert:
+// nothing in it needs an answer this minute.
 function Notice({
   icon: Icon,
   title,
@@ -97,13 +112,25 @@ function Notice({
   );
 }
 
+// The line about emails that n8n took and has not reported on. The number of minutes is the server's
+// own (AWAITING_REPORT_MS), so the line and the count it is about cannot disagree. n8n's executions
+// are where to look, since n8n holds the runs that went wrong.
+function awaitingReportLine(count: number): string {
+  const minutes = AWAITING_REPORT_MS / 60_000;
+  const emails = count === 1 ? "email" : "emails";
+  const has = count === 1 ? "still has" : "still have";
+  return `${count} ${emails} handed to n8n more than ${minutes} minutes ago ${has} no confirmation. Check n8n's executions.`;
+}
+
 type Status = keyof Health["counts"];
 
 // The states an email can be in, in the order the tiles show them. Written for every one of them,
-// so a new state cannot be added without saying how it reads here.
+// so a new state cannot be added without saying how it reads here. "Delivered" is the state of an
+// email that was handed to n8n, whatever became of it after: n8n can still fail to send it. So the
+// tile does not say "Delivered", which would read as the email reaching the person.
 const COUNT_LABELS: Record<Status, string> = {
   pending: "Pending",
-  delivered: "Delivered",
+  delivered: "Handed to n8n",
   failed: "Failed",
   paused: "Paused",
   skipped: "Skipped",
@@ -129,7 +156,9 @@ function Counts({ counts }: { counts: Health["counts"] }) {
   );
 }
 
-function RunRemindersButton() {
+// Off while the automation is not set up: nothing can be sent then, so a press could only file a run
+// called "Run reminders now" among the automation errors. The notice at the top says why it is off.
+function RunRemindersButton({ disabled }: { disabled: boolean }) {
   const start = useMutation(api.automationAdmin.runReminders);
   // While the server is answering the button waits.
   const [busy, setBusy] = useState(false);
@@ -146,6 +175,7 @@ function RunRemindersButton() {
       busy={busy}
       busyLabel="Starting..."
       variant="outline"
+      disabled={disabled}
       onClick={() => void run()}
     >
       Run overdue reminders now
@@ -153,18 +183,27 @@ function RunRemindersButton() {
   );
 }
 
+// A section of the tab under a heading. Given a `headingRef` the heading can be given focus from
+// code (a tabindex of -1) without being a stop of its own when someone tabs through the page.
 function Section({
   id,
   title,
+  headingRef,
   children,
 }: {
   id: string;
   title: string;
+  headingRef?: RefObject<HTMLHeadingElement | null>;
   children: ReactNode;
 }) {
   return (
     <section aria-labelledby={id} className="flex flex-col gap-3">
-      <h2 id={id} className="text-lg font-medium">
+      <h2
+        id={id}
+        ref={headingRef}
+        tabIndex={headingRef === undefined ? undefined : -1}
+        className="rounded-sm text-lg font-medium outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+      >
         {title}
       </h2>
       {children}
@@ -172,16 +211,27 @@ function Section({
   );
 }
 
-// One email an admin can send again. It leaves the list by itself once it is queued again.
-function FailedRow({ item, now }: { item: FailedEmail; now: number }) {
+// One email an admin can send again. It leaves the list by itself once it is queued again, and the
+// button the keyboard was on goes with it, so `onSent` is called then and the page puts focus where
+// it can stay.
+function FailedRow({
+  item,
+  now,
+  onSent,
+}: {
+  item: FailedEmail;
+  now: number;
+  onSent: () => void;
+}) {
   const retry = useMutation(api.automationAdmin.retry);
   const [busy, setBusy] = useState(false);
 
   async function sendAgain() {
     if (busy) return;
     setBusy(true);
-    await runRetry(retry, item.outboxId);
+    const worked = await runRetry(retry, item.outboxId);
     setBusy(false);
+    if (worked) onSent();
   }
 
   return (
@@ -253,6 +303,10 @@ function ErrorRow({ run, now }: { run: WorkflowError; now: number }) {
 }
 
 function Overview({ health, now }: { health: Health; now: number }) {
+  // After an email is sent again its row leaves the list, and with it the button that had focus, so
+  // focus would fall to the page. The heading of the list takes it instead.
+  const failedHeading = useRef<HTMLHeadingElement>(null);
+
   return (
     <>
       <Counts counts={health.counts} />
@@ -265,22 +319,30 @@ function Overview({ health, now }: { health: Health; now: number }) {
               {health.emailsToday} of {health.emailCap}
             </span>
           </p>
+          {/* The last reminder email on record, not the last run of the schedule: on a day with
+              nothing overdue the schedule runs and sends none. */}
           <p>
-            Last reminder run{" "}
+            Last reminder email{" "}
             <span className="font-medium text-foreground">
-              {health.lastReminderAt === null
-                ? "never"
-                : formatAgo(health.lastReminderAt, now)}
+              {health.lastReminderAt === null ? (
+                "none yet"
+              ) : (
+                <TimeAgo at={health.lastReminderAt} now={now} />
+              )}
             </span>
           </p>
         </div>
-        <RunRemindersButton />
+        <RunRemindersButton disabled={!health.configured} />
       </div>
 
       {/* This list is not the Failed count above in another form: it also holds the emails the
           day's limit turned away and the ones n8n could not send, and only the newest are listed.
           So the two are never added together or compared. */}
-      <Section id="automation-failed" title="Failed notifications">
+      <Section
+        id="automation-failed"
+        title="Failed notifications"
+        headingRef={failedHeading}
+      >
         {health.failed.length === 0 ? (
           <EmptyState>No failed notifications.</EmptyState>
         ) : (
@@ -299,7 +361,12 @@ function Overview({ health, now }: { health: Health; now: number }) {
             </TableHeader>
             <TableBody>
               {health.failed.map((item) => (
-                <FailedRow key={item.outboxId} item={item} now={now} />
+                <FailedRow
+                  key={item.outboxId}
+                  item={item}
+                  now={now}
+                  onSent={() => failedHeading.current?.focus()}
+                />
               ))}
             </TableBody>
           </Table>
@@ -332,9 +399,10 @@ function Overview({ health, now }: { health: Health; now: number }) {
 }
 
 // How the notification emails are going: whether the automation is on, how many emails are in
-// each state, how many went out today, when the overdue reminders last ran, the emails that
-// could not be sent with a button to send each again, and the recent failed runs of the n8n
-// workflows. An admin can also run the reminders on request.
+// each state, how many went out today, when the last overdue reminder email was recorded, the
+// emails n8n took and has not confirmed, the emails that could not be sent with a button to send
+// each again, and the recent failed runs of the n8n workflows. An admin can also run the reminders
+// on request.
 export function AutomationHealth() {
   const health = useQuery(api.automationAdmin.health);
   const now = useNow(AGO_REFRESH_MS);
@@ -359,6 +427,11 @@ export function AutomationHealth() {
           <Notice icon={InfoIcon}>
             Automation isn&apos;t set up here yet. Notifications wait until it
             is.
+          </Notice>
+        )}
+        {health !== undefined && health.awaitingReport > 0 && (
+          <Notice icon={InfoIcon}>
+            {awaitingReportLine(health.awaitingReport)}
           </Notice>
         )}
       </div>

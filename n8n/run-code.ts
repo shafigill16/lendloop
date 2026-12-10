@@ -85,8 +85,9 @@ export type RunInput = {
 };
 
 // The lines the task runner puts before the code, copied from its source (js-task-runner.js,
-// createVmExecutableCode). They freeze the built-in objects and take away what the code could use to
-// get out, so the code is tried in the same state.
+// createVmExecutableCode) in the n8nio/runners 3.5.5 image. They freeze the built-in objects and take
+// away what the code could use to get out, so the code is tried in the same state. They are a copy, so
+// when the runners image is upgraded from 3.5.5, compare them with the runner's source again.
 const RUNNER_PRELUDE = [
   "globalThis.global = globalThis",
   "var module = { exports: {} }",

@@ -19,9 +19,10 @@ beforeEach(() => {
 });
 
 describe("runRetry", () => {
-  test("sends the email's id, and says it is queued again", async () => {
+  // True when it worked: the row leaves the list then, and the page puts focus where it can stay.
+  test("sends the email's id, says it is queued again, and gives back true", async () => {
     const retry = vi.fn().mockResolvedValue(null);
-    await runRetry(retry, outboxId);
+    await expect(runRetry(retry, outboxId)).resolves.toBe(true);
     expect(retry).toHaveBeenCalledExactlyOnceWith({ outboxId });
     expect(toast.success).toHaveBeenCalledExactlyOnceWith("Queued again.");
     expect(toast.error).not.toHaveBeenCalled();
@@ -34,7 +35,8 @@ describe("runRetry", () => {
     const retry = vi
       .fn()
       .mockRejectedValue(new ConvexError({ code: "CONFLICT", message }));
-    await runRetry(retry, outboxId);
+    // The email is still in the list, so there is nowhere else for focus to go: false.
+    await expect(runRetry(retry, outboxId)).resolves.toBe(false);
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(message);
     expect(toast.success).not.toHaveBeenCalled();
   });
@@ -51,9 +53,9 @@ describe("runRetry", () => {
   });
 
   // The button waits while the server answers, and comes back when this is over.
-  test("finishes even when the call fails, so the button can come back", async () => {
+  test("finishes even when the call fails, so the button can come back, and gives back false", async () => {
     const retry = vi.fn().mockRejectedValue(new Error("offline"));
-    await expect(runRetry(retry, outboxId)).resolves.toBeUndefined();
+    await expect(runRetry(retry, outboxId)).resolves.toBe(false);
   });
 });
 
@@ -125,5 +127,38 @@ describe("BusyButton", () => {
     const { attributes } = button(markup(false));
     expect(attributes).toContain('type="button"');
     expect(attributes).toContain('aria-label="Retry it"');
+  });
+
+  // The button is off for its own reason (a call is out) and for one the page gives it. Either is
+  // enough, and neither undoes the other.
+  describe("with a disabled of its own from the page", () => {
+    const withDisabled = (busy: boolean, disabled: boolean | undefined) =>
+      button(
+        renderToStaticMarkup(
+          <BusyButton busy={busy} busyLabel="Starting..." disabled={disabled}>
+            Run it
+          </BusyButton>,
+        ),
+      );
+
+    test("is off when the page says so, though no call is out, and keeps its words", () => {
+      const { attributes, label } = withDisabled(false, true);
+      expect(attributes).toContain('disabled=""');
+      expect(label).toBe("Run it");
+    });
+
+    test("stays off while a call is out, whatever the page says", () => {
+      for (const disabled of [false, undefined, true]) {
+        const { attributes, label } = withDisabled(true, disabled);
+        expect(attributes).toContain('disabled=""');
+        expect(label).toBe("Starting...");
+      }
+    });
+
+    test("is on when nothing is out and the page does not turn it off", () => {
+      for (const disabled of [false, undefined]) {
+        expect(withDisabled(false, disabled).attributes).not.toContain('disabled=""');
+      }
+    });
   });
 });

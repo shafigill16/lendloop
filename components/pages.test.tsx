@@ -69,6 +69,7 @@ import type {
   FailedEmail,
   WorkflowError,
 } from "@/convex/automationAdmin";
+import { AWAITING_REPORT_MS } from "@/convex/lib/constants";
 import type { TimelineEntry } from "@/convex/lib/timeline";
 import type { ToolSummary } from "@/convex/tools";
 import { AdminLoans } from "@/components/admin/AdminLoans";
@@ -851,6 +852,15 @@ describe("the admin page for an admin", () => {
     );
   });
 
+  // The five tabs need about 340 px, and a phone has about 328 px of the page to give them. In a strip
+  // of their own they scroll sideways when they do not fit, instead of running off the edge of the page.
+  test("keeps the tabs in a strip that scrolls sideways where the screen is too narrow for them", () => {
+    const { html } = render(<AdminPage />);
+    expect(html).toMatch(
+      /<div class="[^"]*\bmax-w-full\b[^"]*\boverflow-x-auto\b[^"]*"><div[^>]*role="tablist"/,
+    );
+  });
+
   // Only the open tab is mounted, so the others do not ask the server for anything yet.
   test("asks only for what the open tab shows", () => {
     render(<AdminPage />);
@@ -1239,6 +1249,55 @@ describe("the automation tab", () => {
       expect(html).not.toContain('role="alert"');
       expect(html).not.toContain("text-destructive");
     });
+
+    // n8n takes an email and reports later how it went. One that has had no word back for a quarter of
+    // an hour is one n8n may have lost, which nothing else on this tab would show.
+    const MINUTES = AWAITING_REPORT_MS / MINUTE;
+
+    test.each([
+      {
+        count: 1,
+        line: `1 email handed to n8n more than ${MINUTES} minutes ago still has no confirmation. Check n8n's executions.`,
+      },
+      {
+        count: 2,
+        line: `2 emails handed to n8n more than ${MINUTES} minutes ago still have no confirmation. Check n8n's executions.`,
+      },
+      {
+        count: 40,
+        line: `40 emails handed to n8n more than ${MINUTES} minutes ago still have no confirmation. Check n8n's executions.`,
+      },
+    ])("say so when $count handed to n8n have no confirmation", ({ count, line }) => {
+      mock.answers["automationAdmin:health"] = health({ awaitingReport: count });
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain(line);
+      // Put into the live region with the other notices, above the numbers, and calm like them.
+      expect(html.indexOf("no confirmation")).toBeGreaterThan(html.indexOf('aria-live="polite"'));
+      expect(html.indexOf("<dl")).toBeGreaterThan(html.indexOf("no confirmation"));
+      expect(html).not.toContain('role="alert"');
+      expect(html).not.toContain("text-destructive");
+    });
+
+    test("say nothing of it when no email is waiting for a confirmation", () => {
+      mock.answers["automationAdmin:health"] = health({ awaitingReport: 0 });
+      expect(render(<AutomationHealth />).text).not.toContain("no confirmation");
+    });
+
+    // The number of minutes in the line is the server's own limit, not a copy of it.
+    test("say the quarter of an hour the server waits", () => {
+      expect(MINUTES).toBe(15);
+    });
+
+    test("come after the notices for a pause and for a setup that is missing", () => {
+      mock.answers["automationAdmin:health"] = health({
+        paused: true,
+        configured: false,
+        awaitingReport: 3,
+      });
+      const { text } = render(<AutomationHealth />);
+      expect(text.indexOf(PAUSED)).toBeLessThan(text.indexOf(NOT_SET_UP));
+      expect(text.indexOf(NOT_SET_UP)).toBeLessThan(text.indexOf("no confirmation"));
+    });
   });
 
   describe("the counts", () => {
@@ -1254,10 +1313,19 @@ describe("the automation tab", () => {
       });
       const { html, text } = render(<AutomationHealth />);
       expect(text).toContain(
-        "Pending 4 Delivered 120 Failed 2 Paused 7 Skipped 15",
+        "Pending 4 Handed to n8n 120 Failed 2 Paused 7 Skipped 15",
       );
       expect(html.match(/<dt[ >]/g)).toHaveLength(5);
       expect(html.match(/<dd[ >]/g)).toHaveLength(5);
+    });
+
+    // The tile counts the emails that were handed to n8n, whatever became of them after that: n8n can
+    // still fail to send one. "Delivered" would read as the email reaching the person.
+    test("call the delivered count what it is: the emails handed to n8n", () => {
+      mock.answers["automationAdmin:health"] = health();
+      const { text } = render(<AutomationHealth />);
+      expect(text).toContain("Handed to n8n 40");
+      expect(text).not.toContain("Delivered");
     });
 
     test("show zero as a count", () => {
@@ -1265,7 +1333,7 @@ describe("the automation tab", () => {
         counts: { pending: 0, delivered: 0, failed: 0, paused: 0, skipped: 0 },
       });
       expect(render(<AutomationHealth />).text).toContain(
-        "Pending 0 Delivered 0 Failed 0 Paused 0 Skipped 0",
+        "Pending 0 Handed to n8n 0 Failed 0 Paused 0 Skipped 0",
       );
     });
 
@@ -1281,7 +1349,7 @@ describe("the automation tab", () => {
       });
       const { html, text } = render(<AutomationHealth />);
       expect(text).toContain(
-        "Pending 0 Delivered 9 Failed 2 Paused 0 Skipped 3",
+        "Pending 0 Handed to n8n 9 Failed 2 Paused 0 Skipped 3",
       );
       // The header and the five emails.
       expect(tables(html)[0]).toHaveLength(6);
@@ -1293,7 +1361,7 @@ describe("the automation tab", () => {
     });
   });
 
-  describe("the day's emails and the last reminder run", () => {
+  describe("the day's emails and the last reminder email", () => {
     test("say how many emails went out today, out of how many are allowed", () => {
       mock.answers["automationAdmin:health"] = health({
         emailsToday: 12,
@@ -1314,26 +1382,38 @@ describe("the automation tab", () => {
       );
     });
 
-    test("say how long ago the reminders last ran", () => {
+    // What is shown is the last reminder email on record, not the last run of the schedule: a day with
+    // nothing overdue sends none, and "last run: never" would read as the schedule not running.
+    test("say how long ago the last reminder email was recorded", () => {
       mock.answers["automationAdmin:health"] = health({
         lastReminderAt: NOW - 3 * HOUR,
       });
-      expect(render(<AutomationHealth />).text).toContain(
-        "Last reminder run 3 hours ago",
+      const hours = render(<AutomationHealth />);
+      expect(hours.text).toContain("Last reminder email 3 hours ago");
+      expect(hours.html).toMatch(
+        /Last reminder email[\s\S]*?<time[^>]*datetime="2026-12-10T09:00:00\.000Z"[^>]*>3 hours ago<\/time>/i,
       );
       mock.answers["automationAdmin:health"] = health({
         lastReminderAt: NOW - 20_000,
       });
       expect(render(<AutomationHealth />).text).toContain(
-        "Last reminder run just now",
+        "Last reminder email just now",
       );
     });
 
-    test("say never when the reminders have not run", () => {
+    test("say none yet when no reminder email has been recorded", () => {
       mock.answers["automationAdmin:health"] = health({ lastReminderAt: null });
-      expect(render(<AutomationHealth />).text).toContain(
-        "Last reminder run never",
-      );
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain("Last reminder email none yet");
+      // There is no moment to put in the markup.
+      expect(html).not.toMatch(/Last reminder email[\s\S]*?<time/i);
+    });
+
+    test("no longer talk of a run of the reminders", () => {
+      for (const lastReminderAt of [null, NOW - 3 * HOUR]) {
+        mock.answers["automationAdmin:health"] = health({ lastReminderAt });
+        expect(render(<AutomationHealth />).text).not.toContain("Last reminder run");
+      }
     });
   });
 
@@ -1345,15 +1425,36 @@ describe("the automation tab", () => {
       ]);
     });
 
-    // Not set up, or paused: the run is still the admin's to ask for, and the server says how it went.
-    test("is there when the automation is paused or not set up", () => {
+    // The opening tag of the run button in some markup.
+    const runButton = (html: string) =>
+      /<button([^>]*)>\s*Run overdue reminders now/.exec(html)?.[1] ?? "";
+
+    // Paused: the run is still the admin's to ask for, and the server says how it went.
+    test("is on while the automation is paused", () => {
+      mock.answers["automationAdmin:health"] = health({ paused: true });
+      const { html } = render(<AutomationHealth />);
+      expect(buttonLabels(html)).toEqual(["Run overdue reminders now"]);
+      expect(runButton(html)).not.toContain('disabled=""');
+    });
+
+    // Not set up: nothing can be sent, so a press could only file a failed run called "Run reminders
+    // now" under the automation errors. The notice above the tab says why it is off.
+    test("is off while the automation is not set up, with its words still on it", () => {
+      mock.answers["automationAdmin:health"] = health({ configured: false });
+      const { html, text } = render(<AutomationHealth />);
+      expect(buttonLabels(html)).toEqual(["Run overdue reminders now"]);
+      expect(runButton(html)).toContain('disabled=""');
+      expect(text).toContain(NOT_SET_UP);
+    });
+
+    test("is off when it is not set up and paused too, and on once it is set up", () => {
       mock.answers["automationAdmin:health"] = health({
         paused: true,
         configured: false,
       });
-      const { html } = render(<AutomationHealth />);
-      expect(buttonLabels(html)).toEqual(["Run overdue reminders now"]);
-      expect(html).not.toContain('disabled=""');
+      expect(runButton(render(<AutomationHealth />).html)).toContain('disabled=""');
+      mock.answers["automationAdmin:health"] = health({ paused: true });
+      expect(runButton(render(<AutomationHealth />).html)).not.toContain('disabled=""');
     });
   });
 
@@ -1452,6 +1553,19 @@ describe("the automation tab", () => {
         "Retry",
         "Retry",
       ]);
+    });
+
+    // A row leaves the list once its email is queued again, and the button that had the keyboard
+    // goes with it. The heading of the list can be given focus then, but only if it can take it
+    // (a tabindex of -1) without being a stop of its own on the way through the page.
+    test("have a heading that can be given focus, though not by tabbing", () => {
+      for (const failed of [[failedEmail()], []]) {
+        mock.answers["automationAdmin:health"] = health({ failed });
+        const { html } = render(<AutomationHealth />);
+        expect(html).toMatch(/<h2[^>]*id="automation-failed"[^>]*tabindex="-1"/);
+        // The other heading is nowhere that focus is sent.
+        expect(html).not.toMatch(/<h2[^>]*id="automation-errors"[^>]*tabindex/);
+      }
     });
 
     test("have the exact moment of each failure in the markup", () => {

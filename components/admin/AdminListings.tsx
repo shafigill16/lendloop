@@ -128,7 +128,7 @@ export function RemoveListingForm({
         <div className="flex justify-between gap-3 text-xs text-muted-foreground">
           <p id={hintId}>
             {LIMITS.reasonMin} to {LIMITS.reasonMax} characters. It goes in the
-            audit log.
+            audit log and is sent to the listing&apos;s owner in an email.
           </p>
           <p
             aria-hidden="true"
@@ -161,6 +161,20 @@ export function RemoveListingForm({
   );
 }
 
+// What the dialog says before a listing is taken down. The reason the admin writes is not for the
+// audit log alone: the email that tells the owner their listing is down carries it, as it was
+// written. So that is said here, with what else happens. It is the words of the dialog as a function
+// of its own so that they can be held to what the server does.
+export function removalNotice(toolName: string, ownerName: string): string {
+  return (
+    `${toolName} will come down for everyone, ${ownerName} included. ` +
+    `${ownerName} is emailed about it, with the reason you give. ` +
+    "Requests still waiting on it are called off, and the people who asked are told. " +
+    "A loan that is already out stays as it is, so it can still be marked returned. " +
+    "This can't be undone."
+  );
+}
+
 // The Remove button for one row, and the dialog it opens. The form is only mounted while the
 // dialog is open, so it starts empty every time.
 function RemoveButton({ tool }: { tool: AdminTool }) {
@@ -177,10 +191,7 @@ function RemoveButton({ tool }: { tool: AdminTool }) {
         <DialogHeader>
           <DialogTitle>Remove this listing?</DialogTitle>
           <DialogDescription className="wrap-anywhere">
-            {tool.name} will come down for everyone, {tool.ownerName} included.
-            Requests still waiting on it are called off, and the people who
-            asked are told. A loan that is already out stays as it is, so it can
-            still be marked returned. This can&apos;t be undone.
+            {removalNotice(tool.name, tool.ownerName)}
           </DialogDescription>
         </DialogHeader>
         <RemoveListingForm
@@ -259,7 +270,8 @@ function ListingRow({ tool }: { tool: AdminTool }) {
 }
 
 // Every listing, with the owner's whole name. Removed ones are hidden until asked for. Taking a
-// listing down asks for a reason, which the server keeps in the audit log.
+// listing down asks for a reason, which the server keeps in the audit log and sends to the listing's
+// owner in an email.
 export function AdminListings() {
   const [showRemoved, setShowRemoved] = useState(false);
   const tools = useQuery(api.admin.tools, { includeRemoved: showRemoved });

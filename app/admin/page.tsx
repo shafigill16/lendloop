@@ -23,13 +23,17 @@ function AdminTabs() {
         </p>
       </div>
       <Tabs defaultValue="listings" className="gap-4">
-        <TabsList>
-          <TabsTrigger value="listings">Listings</TabsTrigger>
-          <TabsTrigger value="loans">Loans</TabsTrigger>
-          <TabsTrigger value="users">Users</TabsTrigger>
-          <TabsTrigger value="audit">Audit log</TabsTrigger>
-          <TabsTrigger value="automation">Automation</TabsTrigger>
-        </TabsList>
+        {/* The five tabs need about 340 px, and a phone gives them about 328. In a strip of their
+            own they scroll sideways when there is not room, and do not run off the page. */}
+        <div className="max-w-full overflow-x-auto">
+          <TabsList>
+            <TabsTrigger value="listings">Listings</TabsTrigger>
+            <TabsTrigger value="loans">Loans</TabsTrigger>
+            <TabsTrigger value="users">Users</TabsTrigger>
+            <TabsTrigger value="audit">Audit log</TabsTrigger>
+            <TabsTrigger value="automation">Automation</TabsTrigger>
+          </TabsList>
+        </div>
         <TabsContent value="listings">
           <AdminListings />
         </TabsContent>
