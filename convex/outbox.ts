@@ -31,6 +31,12 @@ import { isSecretConfigured, signedHeaders } from "./lib/signing";
 // The path of n8n's webhook for loan events, under the address in N8N_WEBHOOK_BASE_URL.
 const LOAN_EVENT_PATH = "lendloop-loan-event";
 
+// The address of one of n8n's webhooks: the address in N8N_WEBHOOK_BASE_URL and the path, with one
+// slash between them whether or not the address ends in one.
+export function webhookUrl(baseUrl: string, path: string): string {
+  return `${baseUrl.replace(/\/$/, "")}/${path}`;
+}
+
 // The sweep takes a row once the time of its next try, or of its queueing when it has had no try,
 // is more than this long ago.
 const SWEEP_AFTER_MS = 15 * 60_000;
@@ -104,8 +110,7 @@ export const claim = internalMutation({
 
     return {
       payload: built.payload,
-      // One slash between the address and the path, whether or not the address ends in one.
-      url: `${baseUrl.replace(/\/$/, "")}/${LOAN_EVENT_PATH}`,
+      url: webhookUrl(baseUrl, LOAN_EVENT_PATH),
     };
   },
 });
@@ -136,10 +141,12 @@ function describeFailure(error: unknown): string {
 
 // Sends one payload to n8n, signed with the secret for requests in that direction, and says how it
 // went: a 2xx answer is a success, any other is `HTTP <status>`, and a request that fails is
-// `timeout` or `network error`. It does not throw. The answer's body is never read.
+// `timeout` or `network error`. It does not throw. The answer's body is never read. The payload is
+// a notification, or the request to run the reminders now (see automation.ts): everything this app
+// sends to n8n leaves this way.
 export async function postToN8n(
   url: string,
-  payload: NotificationPayload,
+  payload: object,
   secret: string | undefined,
 ): Promise<SendResult> {
   // The signing code signs with any text it is given, so a secret that is not set properly stops
@@ -156,8 +163,9 @@ export async function postToN8n(
       method: "POST",
       headers: { "Content-Type": "application/json", ...signature },
       body,
-      // A redirect is not followed: the body carries a name and an address, and is for n8n alone.
-      // The 3xx answer comes back as it is, and reads as a failure like any other that is not a 2xx.
+      // A redirect is not followed: the body of a notification carries a name and an address, and is
+      // for n8n alone. The 3xx answer comes back as it is, and reads as a failure like any other that
+      // is not a 2xx.
       redirect: "manual",
       signal: requestSignal(),
     });

@@ -17,6 +17,7 @@ function freezeClock(iso: string) {
 test.each([
   { name: "createTool", perHour: 10 },
   { name: "requestLoan", perHour: 20 },
+  { name: "runReminders", perHour: 6 },
 ] as const)(
   "$name allows $perHour an hour per user, then refuses and says how long to wait",
   async ({ name, perHour }) => {

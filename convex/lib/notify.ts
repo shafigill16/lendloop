@@ -7,7 +7,8 @@ import { isSecretConfigured } from "./signing";
 // What an email is made of, and the limits on sending them. Nothing here sends anything: it builds
 // the payload for one queued notification and keeps the counts the limits are checked against.
 
-// The most emails sent in one UTC day. The rest wait for the next day.
+// The most emails sent in one UTC day. One past it is skipped, not held over to the next day: an
+// admin can send it again from the Automation tab.
 export const EMAIL_DAILY_CAP = 80;
 
 // How many times a notification is tried before it is marked failed.
@@ -139,6 +140,10 @@ export async function buildNotification(
   }
   return { payload };
 }
+
+// What the report of how a notification went is filed under. A notification is told apart by its
+// event, so each email has one record however often n8n reports it.
+export const notificationKey = (eventId: string) => `notification:${eventId}`;
 
 // How many emails have been sent on a UTC day, written YYYY-MM-DD.
 export async function emailsSentOn(

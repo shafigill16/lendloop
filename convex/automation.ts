@@ -1,7 +1,9 @@
 import type { WithoutSystemFields } from "convex/server";
 import { v, type Infer, type ObjectType } from "convex/values";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
+  internalAction,
   internalMutation,
   internalQuery,
   type MutationCtx,
@@ -10,15 +12,20 @@ import {
 import { daysInclusive, todayUtc } from "./lib/dates";
 import {
   EMAIL_DAILY_CAP,
+  automationConfigured,
   countEmail,
   emailsSentOn,
   isSeedAddress,
+  notificationKey,
   notificationsPaused,
 } from "./lib/notify";
+import { postToN8n, webhookUrl } from "./outbox";
 
 // What n8n asks of the app and tells it, behind the signed endpoints in http.ts: which loans are
-// overdue and need a reminder, how each email went, and which runs of a workflow failed. Every
-// function here is internal, and each runs only once http.ts has checked the signature.
+// overdue and need a reminder, how each email went, and which runs of a workflow failed. Each of
+// those functions is internal, and runs only once http.ts has checked the signature. The one
+// request that goes the other way is at the end: an admin's "run the reminders now"
+// (automationAdmin.ts), which is sent to n8n from here.
 
 // The longest text kept from n8n, in characters. Anything past it is cut off.
 const MAX_TEXT = 500;
@@ -30,9 +37,9 @@ function clean(text: string | undefined): string | undefined {
   return kept === "" ? undefined : kept;
 }
 
-// What an email result is filed under. A notification is told apart by its event, and a reminder by
-// its loan and the day it is for, so each email has one record however often it is reported.
-const notificationKey = (eventId: string) => `notification:${eventId}`;
+// What an email result is filed under. A notification is told apart by its event (`notificationKey`,
+// which the timeline reads it by too), and a reminder by its loan and the day it is for, so each
+// email has one record however often it is reported.
 const reminderKey = (loanId: string, day: string) => `overdue:${loanId}:${day}`;
 
 // ---- the loans that are overdue ---------------------------------------------------------
@@ -286,5 +293,44 @@ export const recordFailure = internalMutation({
       message: clean(message) ?? "",
     });
     return true;
+  },
+});
+
+// ---- asking n8n to run the reminders now ------------------------------------------------
+
+// The path of n8n's webhook that sends the overdue reminders, under the address in
+// N8N_WEBHOOK_BASE_URL.
+const RUN_REMINDERS_PATH = "lendloop-run-reminders";
+
+// What a request that did not get through is filed under in the list of failed runs of the n8n
+// workflows, which is where an admin looks for it.
+const RUN_REMINDERS_WORKFLOW = "Run reminders now";
+
+// Sends the request that `runReminders` queued: a signed POST of the time it was made, to n8n's
+// webhook for it, the same way a notification is sent. n8n's reminders workflow reads the loans that
+// are overdue from `GET /automation/overdue`. A request that does not get through is not tried
+// again, since the admin can press the button once more. It is recorded as a failed run of a
+// workflow called "Run reminders now", with one of the short reasons the outbox keeps (`HTTP 500`,
+// `timeout`, `network error`, `not configured`), so the admin sees it among the failed runs.
+export const triggerReminders = internalAction({
+  args: { requestedAt: v.number() },
+  // The return type is written out because this action calls functions of its own module through
+  // `internal`. Left to be worked out, TypeScript finds the type of each depends on the other.
+  handler: async (ctx, { requestedAt }): Promise<void> => {
+    const baseUrl = process.env.N8N_WEBHOOK_BASE_URL;
+    const result =
+      automationConfigured() && baseUrl !== undefined
+        ? await postToN8n(
+            webhookUrl(baseUrl, RUN_REMINDERS_PATH),
+            { requestedAt },
+            process.env.LENDLOOP_TO_N8N_SECRET,
+          )
+        : { ok: false as const, error: "not configured" };
+    if (result.ok) return;
+    await ctx.runMutation(internal.automation.recordFailure, {
+      executionId: `trigger:${crypto.randomUUID()}`,
+      workflow: RUN_REMINDERS_WORKFLOW,
+      message: result.error,
+    });
   },
 });

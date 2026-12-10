@@ -9,12 +9,14 @@ import { fail } from "./errors";
 export const rateLimiter = new RateLimiter(components.rateLimiter, {
   createTool: { kind: "fixed window", rate: 10, period: HOUR },
   requestLoan: { kind: "fixed window", rate: 20, period: HOUR },
+  // An admin asking n8n to send the overdue reminders now.
+  runReminders: { kind: "fixed window", rate: 6, period: HOUR },
 });
 
 // Counts one use of the limit for this user, and refuses when they are out of them.
 export async function enforceLimit(
   ctx: MutationCtx,
-  name: "createTool" | "requestLoan",
+  name: "createTool" | "requestLoan" | "runReminders",
   userId: Id<"users">,
 ): Promise<void> {
   const { ok, retryAfter } = await rateLimiter.limit(ctx, name, {

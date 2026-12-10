@@ -10,6 +10,7 @@
 
 import type * as admin from "../admin.js";
 import type * as automation from "../automation.js";
+import type * as automationAdmin from "../automationAdmin.js";
 import type * as crons from "../crons.js";
 import type * as http from "../http.js";
 import type * as lib_audit from "../lib/audit.js";
@@ -22,6 +23,7 @@ import type * as lib_functions from "../lib/functions.js";
 import type * as lib_limits from "../lib/limits.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_signing from "../lib/signing.js";
+import type * as lib_timeline from "../lib/timeline.js";
 import type * as lib_validators from "../lib/validators.js";
 import type * as loans from "../loans.js";
 import type * as operator from "../operator.js";
@@ -38,6 +40,7 @@ import type {
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
   automation: typeof automation;
+  automationAdmin: typeof automationAdmin;
   crons: typeof crons;
   http: typeof http;
   "lib/audit": typeof lib_audit;
@@ -50,6 +53,7 @@ declare const fullApi: ApiFromModules<{
   "lib/limits": typeof lib_limits;
   "lib/notify": typeof lib_notify;
   "lib/signing": typeof lib_signing;
+  "lib/timeline": typeof lib_timeline;
   "lib/validators": typeof lib_validators;
   loans: typeof loans;
   operator: typeof operator;

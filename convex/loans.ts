@@ -316,16 +316,23 @@ export const incoming = userQuery({
   },
 });
 
+// Who may see a loan: the two people on it, and admins. Everything that is about one loan alone
+// (the loan itself, its timeline of emails) goes by this, so they are never seen by different people.
+export function canSeeLoan(loan: Doc<"loans">, viewer: Doc<"users">): boolean {
+  return (
+    loan.ownerId === viewer._id ||
+    loan.borrowerId === viewer._id ||
+    viewer.role === "admin"
+  );
+}
+
 // One loan, for the two people on it and for an admin. Anyone else gets null, the same as for a
 // loan that does not exist, so the answer says nothing about which ids are real.
 export const get = userQuery({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
     const loan = await ctx.db.get(loanId);
-    if (loan === null) return null;
-    const involved =
-      loan.ownerId === ctx.user._id || loan.borrowerId === ctx.user._id;
-    if (!involved && ctx.user.role !== "admin") return null;
+    if (loan === null || !canSeeLoan(loan, ctx.user)) return null;
     return await loanView(ctx, loan, ctx.user);
   },
 });
