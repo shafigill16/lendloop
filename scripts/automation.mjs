@@ -3,7 +3,7 @@
 //   node scripts/automation.mjs init                       write n8n/.env with fresh secrets
 //   node scripts/automation.mjs n8n [--credentials-only]   put the credentials and the workflows into n8n
 //   node scripts/automation.mjs convex [--inbound-only]    set the environment variables on Convex
-//   node scripts/automation.mjs rotate                     new signing secrets, then n8n and convex
+//   node scripts/automation.mjs rotate                     new signing secrets: the n8n credentials, then convex
 //
 // Every command prints the names of what it set and never a value. The secrets live in n8n/.env,
 // which git ignores. They go to n8n as encrypted credentials and to Convex as environment
@@ -182,6 +182,18 @@ export function renderWorkflow(json, config) {
   return out;
 }
 
+// The settings the workflow files are filled in with, from the values in n8n/.env. The address of the
+// API is put in front of other addresses ("<it>/automation/results"), so the spaces and the slashes at
+// its end are taken off: left on, the slash would give two, and a 404 from every call the workflows
+// make. The other two are left as they are, and `runN8n` refuses the ones that cannot be used.
+export function workflowSettings(env) {
+  const settings = Object.fromEntries(WORKFLOW_TOKENS.map((name) => [name, env[name]]));
+  if (typeof settings.LENDLOOP_API_URL === "string") {
+    settings.LENDLOOP_API_URL = settings.LENDLOOP_API_URL.trim().replace(/\/+$/, "");
+  }
+  return settings;
+}
+
 // The workflow files, filled in for this PC, in the order to import them. Reads and checks all of
 // them before anything is sent to n8n, so a bad one stops the whole thing with n8n untouched.
 function loadWorkflows(folder, config) {
@@ -331,6 +343,13 @@ function credentialExists(compose, id) {
   }
 }
 
+// What cannot be in the sender or the operator's address: a double quote or a backslash, which end or
+// bend the string it is written into, or a control character, a line break among them, which breaks
+// the line. Both are written into double-quoted strings in three Code nodes of the workflows, and
+// `renderWorkflow` only escapes a value for the JSON file, which does nothing for the code inside it.
+// So the node would fail when it ran, long after the import. Better to refuse here.
+const UNSAFE_IN_CODE = /["\\\u0000-\u001f]/;
+
 // What has to be right before n8n is touched. Says which setting is wrong, never what it holds.
 function requireN8nSettings(env, { workflows }) {
   for (const name of SIGNING_SECRETS) {
@@ -339,15 +358,22 @@ function requireN8nSettings(env, { workflows }) {
   if (workflows && isBlank(env.OPERATOR_EMAIL)) {
     throw new Error("OPERATOR_EMAIL in n8n/.env is empty: put the address of whoever runs the app there");
   }
+  if (workflows) {
+    for (const name of ["EMAIL_FROM", "OPERATOR_EMAIL"]) {
+      if (typeof env[name] === "string" && UNSAFE_IN_CODE.test(env[name])) {
+        throw new Error(
+          `${name} in n8n/.env has a double quote, a backslash or a control character in it, which the workflows cannot take: take it out`,
+        );
+      }
+    }
+  }
 }
 
 // `n8n`: the credentials, and unless `credentialsOnly` the workflows too. A workflow is imported
 // from a copy with this PC's settings filled in, then published. Returns nothing; says what it did.
 export function runN8n({ env, credentialsOnly = false, compose, workflowsDir = WORKFLOWS_DIR, log = console.log }) {
   requireN8nSettings(env, { workflows: !credentialsOnly });
-  const workflows = credentialsOnly
-    ? []
-    : loadWorkflows(workflowsDir, Object.fromEntries(WORKFLOW_TOKENS.map((name) => [name, env[name]])));
+  const workflows = credentialsOnly ? [] : loadWorkflows(workflowsDir, workflowSettings(env));
 
   // Each n8n command starts n8n up as a program of its own, which takes a while, so say what is going on.
   log("Each n8n command takes about 25 seconds.");
@@ -389,9 +415,23 @@ export function rotate({ envPath = ENV_PATH, applyToN8n, applyToConvex, log = co
     applyToN8n(env);
     applyToConvex(env);
   } catch (error) {
-    error.message += "\nThe new secrets are in n8n/.env. Run the n8n command and then the convex command to finish.";
+    error.message +=
+      "\nThe new secrets are in n8n/.env. Run `node scripts/automation.mjs n8n --credentials-only` and then `node scripts/automation.mjs convex` to finish.";
     throw error;
   }
+}
+
+// The two steps `rotate` takes with the new values: the credentials into n8n, and the settings into
+// Convex. Only the credentials go into n8n. The workflows hold no secrets, so importing them again
+// would change nothing that is signed. Every n8n command takes about 25 seconds, during which n8n and
+// Convex hold different secrets and turn each other's requests down, so the fewer of them the better.
+// And importing the workflows needs the operator's address, which has nothing to do with a secret.
+// `makeCompose` and `makeSetter` are given the new values, so that an error hides those.
+export function rotationSteps({ makeCompose, makeSetter, log = console.log }) {
+  return {
+    applyToN8n: (env) => runN8n({ env, credentialsOnly: true, compose: makeCompose(env), log }),
+    applyToConvex: (env) => runConvex({ env, setVariable: makeSetter(env), log }),
+  };
 }
 
 // ---- running things --------------------------------------------------------------------------
@@ -451,8 +491,21 @@ const USAGE = `Usage: node scripts/automation.mjs <command>
   init                         write n8n/.env with fresh secrets (never overwrites)
   n8n [--credentials-only]     put the credentials, and the workflows, into the running n8n
   convex [--inbound-only]      set the environment variables on the Convex deployment
-  rotate                       new signing secrets, then n8n and convex
+  rotate                       new signing secrets: the n8n credentials, then convex
 `;
+
+// What `init` says to do next, once the file is made, in the order that works. n8n has to be up before
+// the script can put anything into it. The key for Resend is pasted into n8n's editor by hand, since
+// the script never has it. Convex comes last: it starts sending only once it has all four settings,
+// and n8n has to hold the credentials by then.
+export const INIT_NEXT_STEPS = [
+  "Next:",
+  "  1. Put your address in OPERATOR_EMAIL in n8n/.env.",
+  "  2. In the n8n folder, start n8n: docker compose up -d",
+  "  3. Put the credentials and the workflows into it: node scripts/automation.mjs n8n",
+  "  4. In the n8n editor (http://localhost:5678), open the Resend API credential and paste your Resend key into it.",
+  "  5. Then set the variables on Convex: node scripts/automation.mjs convex",
+].join("\n");
 
 const COMMANDS = {
   init: {
@@ -460,7 +513,7 @@ const COMMANDS = {
     run() {
       const names = initEnv();
       console.log(`Wrote n8n/.env with new values for ${names.join(", ")}`);
-      console.log("Next: put your address in OPERATOR_EMAIL, then run `docker compose up -d` in n8n/");
+      console.log(INIT_NEXT_STEPS);
     },
   },
   n8n: {
@@ -489,10 +542,12 @@ const COMMANDS = {
     flags: [],
     run() {
       readEnvText();
-      rotate({
-        applyToN8n: (env) => runN8n({ env, compose: dockerCompose(secretsIn(env)) }),
-        applyToConvex: (env) => runConvex({ env, setVariable: convexVariableSetter(secretsIn(env)) }),
-      });
+      rotate(
+        rotationSteps({
+          makeCompose: (env) => dockerCompose(secretsIn(env)),
+          makeSetter: (env) => convexVariableSetter(secretsIn(env)),
+        }),
+      );
     },
   },
 };

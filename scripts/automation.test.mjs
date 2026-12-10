@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
   CREDENTIAL_IDS,
+  INIT_NEXT_STEPS,
   SECRET_KEYS,
   convexSettings,
   convexVariableSetter,
@@ -18,9 +19,11 @@ import {
   renderWorkflow,
   rotate,
   rotateSigningSecrets,
+  rotationSteps,
   runN8n,
   runProgram,
   withFileInContainer,
+  workflowSettings,
 } from "./automation.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -506,6 +509,124 @@ describe("rotate", () => {
   });
 });
 
+// What `rotate` does with the new values once they are in the file: into n8n, then into Convex. Only the
+// credentials go into n8n. The workflows hold no secrets, so importing them again would change nothing
+// that is signed. Every n8n command takes about 25 seconds, during which n8n and Convex hold different
+// secrets and turn each other's requests down, so the less of them there are the better. And it would
+// need the operator's address, which has nothing to do with a secret.
+describe("rotationSteps", () => {
+  const stepsFor = (fake, { made = [], set = [] } = {}) =>
+    rotationSteps({
+      makeCompose: (env) => (made.push(["compose", env]), fake.compose),
+      makeSetter: (env) => (made.push(["setter", env]), (name, value) => set.push([name, value])),
+      log: () => {},
+    });
+
+  test("puts only the credentials into n8n, and needs no operator address", () => {
+    const fake = fakeCompose();
+    const { applyToN8n } = stepsFor(fake);
+
+    applyToN8n(fakeEnv({ OPERATOR_EMAIL: "" }));
+
+    const call = importCall(fake.calls, "import:credentials");
+    const records = JSON.parse(fake.copied[inputOf(call)].content);
+    expect(records.map((record) => record.id)).toEqual([
+      CREDENTIAL_IDS.inboundSigning,
+      CREDENTIAL_IDS.outboundSigning,
+      CREDENTIAL_IDS.resend,
+    ]);
+    expect(importCall(fake.calls, "import:workflow")).toBeUndefined();
+    expect(importCall(fake.calls, "publish:workflow")).toBeUndefined();
+  });
+
+  test("leaves the key in Resend API alone when it is there, as the n8n command does", () => {
+    const fake = fakeCompose({ existing: [CREDENTIAL_IDS.resend] });
+
+    stepsFor(fake).applyToN8n(fakeEnv());
+
+    const records = JSON.parse(fake.copied[inputOf(importCall(fake.calls, "import:credentials"))].content);
+    expect(records.map((record) => record.id)).not.toContain(CREDENTIAL_IDS.resend);
+  });
+
+  test("sets the four variables on Convex, in the order the convex command does", () => {
+    const set = [];
+    const { applyToConvex } = stepsFor(fakeCompose(), { set });
+
+    applyToConvex(fakeEnv());
+
+    expect(set.map(([name]) => name)).toEqual([
+      "N8N_TO_LENDLOOP_SECRET",
+      "N8N_WEBHOOK_BASE_URL",
+      "APP_URL",
+      "LENDLOOP_TO_N8N_SECRET",
+    ]);
+  });
+
+  // An error from either command hides the secrets it was given, and these are the new ones.
+  test("makes the compose and the setter from the new values, so those are the ones an error hides", () => {
+    const made = [];
+    const steps = stepsFor(fakeCompose(), { made });
+    const env = fakeEnv();
+
+    steps.applyToN8n(env);
+    steps.applyToConvex(env);
+
+    expect(made.map(([what]) => what)).toEqual(["compose", "setter"]);
+    for (const [, given] of made) expect(given).toBe(env);
+  });
+});
+
+describe("the next steps init prints", () => {
+  test("go all the way: the address, the containers, n8n, the Resend key in the editor, then Convex", () => {
+    const steps = [
+      "OPERATOR_EMAIL",
+      "docker compose up -d",
+      "node scripts/automation.mjs n8n",
+      "Resend",
+      "node scripts/automation.mjs convex",
+    ];
+    let from = 0;
+    for (const step of steps) {
+      const at = INIT_NEXT_STEPS.indexOf(step, from);
+      expect(at, `${step} comes after the step before it`).toBeGreaterThanOrEqual(from);
+      from = at + step.length;
+    }
+  });
+
+  test("say where the key is pasted, and hold no value", () => {
+    expect(INIT_NEXT_STEPS).toContain("http://localhost:5678");
+    expect(INIT_NEXT_STEPS).not.toMatch(/[0-9a-f]{32}/);
+  });
+});
+
+describe("workflowSettings", () => {
+  test("holds the three settings the workflow files are filled in with", () => {
+    expect(workflowSettings(fakeEnv())).toEqual({
+      LENDLOOP_API_URL: "http://host.docker.internal:3211",
+      EMAIL_FROM: "LendLoop <hello@lendloop.test>",
+      OPERATOR_EMAIL: "operator@lendloop.test",
+    });
+  });
+
+  test.each([
+    ["http://host.docker.internal:3211/", "http://host.docker.internal:3211"],
+    ["http://host.docker.internal:3211///", "http://host.docker.internal:3211"],
+    [" http://host.docker.internal:3211/\n", "http://host.docker.internal:3211"],
+    ["http://host.docker.internal:3211/api/", "http://host.docker.internal:3211/api"],
+  ])("takes the slashes and the spaces off the end of the API address %j", (given, used) => {
+    expect(workflowSettings(fakeEnv({ LENDLOOP_API_URL: given })).LENDLOOP_API_URL).toBe(used);
+  });
+
+  test("leaves the sender and the operator's address as they are, and a missing setting missing", () => {
+    const settings = workflowSettings({ EMAIL_FROM: " A <a@lendloop.test>/ ", OPERATOR_EMAIL: "b@lendloop.test/" });
+    expect(settings).toEqual({
+      LENDLOOP_API_URL: undefined,
+      EMAIL_FROM: " A <a@lendloop.test>/ ",
+      OPERATOR_EMAIL: "b@lendloop.test/",
+    });
+  });
+});
+
 describe("convexSettings", () => {
   test("sets the secret n8n signs with first, and the one Convex signs with last", () => {
     const settings = convexSettings(fakeEnv(), { inboundOnly: false });
@@ -823,11 +944,123 @@ describe("runN8n", () => {
     ]);
   });
 
+  // Asking n8n whether Resend API is there can fail for a reason that has nothing to do with it: Docker
+  // not answering, n8n still starting. Read as "it is not there", that would have the import write the
+  // empty token over the key the operator pasted into the editor. So only n8n's own "no such
+  // credential" says it is absent, and anything else stops the import before it writes.
+  test("when n8n cannot say whether Resend API is there, it stops and imports nothing", () => {
+    const fake = fakeCompose({ existing: [CREDENTIAL_IDS.resend], failOn: "export:credentials" });
+
+    expect(() => run(fake, fakeEnv(), { credentialsOnly: true })).toThrow(/export:credentials failed/);
+
+    expect(importCall(fake.calls, "import:credentials")).toBeUndefined();
+  });
+
+  test.each([
+    "docker compose exec failed with exit code 1\nError response from daemon: container is not running",
+    "could not run docker: ENOENT",
+    "docker compose exec failed with exit code 1\nconnect ECONNREFUSED 127.0.0.1:5432",
+    // Close to what n8n says when it is absent, but not that.
+    "docker compose exec failed with exit code 1\nNo credentials found",
+  ])("an error that is not n8n saying the credential is absent is not read as absent: %j", (message) => {
+    const fake = fakeCompose();
+    const compose = (args) => {
+      if (args.includes("export:credentials")) {
+        fake.calls.push(args);
+        throw new Error(message);
+      }
+      return fake.compose(args);
+    };
+
+    expect(() => runN8n({ env: fakeEnv(), compose, credentialsOnly: true, workflowsDir: dir, log: () => {} })).toThrow(
+      message,
+    );
+
+    expect(importCall(fake.calls, "import:credentials")).toBeUndefined();
+  });
+
   test("refuses while the operator address is empty, before it has touched n8n", () => {
     const fake = fakeCompose();
 
     expect(() => run(fake, fakeEnv({ OPERATOR_EMAIL: "  " }))).toThrow(/OPERATOR_EMAIL/);
     expect(fake.calls).toEqual([]);
+  });
+
+  // The sender and the operator's address are written into double-quoted strings in three Code nodes of
+  // the workflows. renderWorkflow escapes a value for the JSON file, which is right for the file and no
+  // help to the code inside it: a quote or a backslash would end or bend the string, and a line break
+  // would break it, when the node ran, long after the import. So these are refused at the import, by
+  // the name of the setting. The credentials alone do not need them.
+  const UNSAFE = [
+    { what: "a double quote", value: 'Lend"Loop <hello@lendloop.test>' },
+    { what: "a backslash", value: "Lend\\Loop <hello@lendloop.test>" },
+    { what: "a line break", value: "Lend\nLoop <hello@lendloop.test>" },
+    { what: "a carriage return", value: "Lend\rLoop <hello@lendloop.test>" },
+    { what: "a tab", value: "Lend\tLoop <hello@lendloop.test>" },
+    { what: "a null character", value: "Lend\u0000Loop <hello@lendloop.test>" },
+    { what: "the last control character below a space", value: "Lend\u001fLoop <hello@lendloop.test>" },
+  ];
+
+  test.each(["EMAIL_FROM", "OPERATOR_EMAIL"].flatMap((name) => UNSAFE.map((row) => ({ name, ...row }))))(
+    "refuses $name with $what in it, naming the setting and not the value, before n8n is touched",
+    ({ name, value }) => {
+      const fake = fakeCompose();
+
+      let message = "";
+      try {
+        run(fake, fakeEnv({ [name]: value }));
+      } catch (error) {
+        message = error.message;
+      }
+
+      expect(message).toContain(name);
+      // Nothing of what was in it, not even the harmless words round the character.
+      for (const piece of ["Lend", "Loop", "hello", "lendloop.test"]) expect(message).not.toContain(piece);
+      expect(fake.calls).toEqual([]);
+    },
+  );
+
+  test.each(["EMAIL_FROM", "OPERATOR_EMAIL"])("lets the credentials go in with an unsafe %s, since no workflow is imported", (name) => {
+    const fake = fakeCompose();
+
+    run(fake, fakeEnv({ [name]: 'Lend"Loop\\' }), { credentialsOnly: true });
+
+    expect(importCall(fake.calls, "import:credentials")).toBeDefined();
+  });
+
+  test("takes the sender and the address that have the other characters an address can have", () => {
+    const fake = fakeCompose();
+    writeWorkflow("notify.json", { id: "lendloopNotify01", nodes: [{ parameters: { from: "__EMAIL_FROM__", to: "__OPERATOR_EMAIL__" } }] });
+
+    run(fake, fakeEnv({ EMAIL_FROM: "O'Neil Tools & Co <hello+tools@lendloop.test>", OPERATOR_EMAIL: "o.neil@lendloop.test" }));
+
+    const [imported] = fake.calls.filter((args) => args.includes("import:workflow"));
+    expect(JSON.parse(fake.copied[inputOf(imported)].content).nodes[0].parameters).toEqual({
+      from: "O'Neil Tools & Co <hello+tools@lendloop.test>",
+      to: "o.neil@lendloop.test",
+    });
+  });
+
+  // The address of the API is put in front of other addresses ("<it>/automation/results"), so a slash at
+  // its end would give two, and a 404 from every call the workflows make.
+  test.each([
+    "http://host.docker.internal:3211/",
+    "http://host.docker.internal:3211///",
+    "  http://host.docker.internal:3211/ \n",
+    "http://host.docker.internal:3211",
+  ])("the address of the API %j is used with no slash at the end", (url) => {
+    const fake = fakeCompose();
+    writeWorkflow("notify.json", {
+      id: "lendloopNotify01",
+      nodes: [{ parameters: { url: "__LENDLOOP_API_URL__/automation/results" } }],
+    });
+
+    run(fake, fakeEnv({ LENDLOOP_API_URL: url }));
+
+    const [imported] = fake.calls.filter((args) => args.includes("import:workflow"));
+    expect(JSON.parse(fake.copied[inputOf(imported)].content).nodes[0].parameters.url).toBe(
+      "http://host.docker.internal:3211/automation/results",
+    );
   });
 
   test("refuses a missing secret, naming it but never showing a value", () => {
@@ -951,6 +1184,13 @@ describe("the compose file", () => {
     expect(published.length).toBeGreaterThan(0);
     for (const port of published) expect(port).toMatch(/^127\.0\.0\.1:/);
     expect(service("postgres")).not.toMatch(/^ {4}ports:/m);
+  });
+
+  // The runner is shut down after 15 seconds without work, and started again by the next task. Starting it
+  // takes about 3 seconds, and a webhook waits for it twice before n8n answers, while Convex gives a
+  // request 10 seconds. A value of 0 turns the shutdown off, so the runner is there when it is needed.
+  test("the task runner is kept running, so the first webhook after a pause does not wait for it to start", () => {
+    expect(service("runners")).toMatch(/^ {6}N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT: "0"$/m);
   });
 
   test("images are pinned to a version, not to latest", () => {
