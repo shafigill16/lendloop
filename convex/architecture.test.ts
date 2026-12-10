@@ -21,6 +21,8 @@ const APPROVED_BUILDERS = [
   "internalQuery",
   "internalMutation",
   "internalAction",
+  // Signed HTTP endpoints for n8n; each verifies the signature before anything else.
+  "httpAction",
 ];
 
 // A name that reads like a builder: the raw ones, or anything ending in Query, Mutation or
@@ -213,7 +215,7 @@ test("the scan lets the allowlisted functions use a raw builder, only in their o
   expect(findViolations("tools", source)).toHaveLength(1);
 });
 
-test("the scan accepts the wrappers and the internal builders", () => {
+test("the scan accepts the wrappers, the internal builders and HTTP actions", () => {
   const source = `
     export const a = userQuery({ args: {}, handler: async () => 1 });
     export const b = userMutation({ args: {}, handler: async () => 1 });
@@ -222,6 +224,7 @@ test("the scan accepts the wrappers and the internal builders", () => {
     export const e = internalQuery({ args: {}, handler: async () => 1 });
     export const f = internalMutation({ args: {}, handler: async () => 1 });
     export const g = internalAction({ args: {}, handler: async () => 1 });
+    export const h = httpAction(async () => new Response());
   `;
   expect(findViolations("loans", source)).toEqual([]);
 });
