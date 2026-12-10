@@ -9,6 +9,7 @@
  */
 
 import type * as admin from "../admin.js";
+import type * as crons from "../crons.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_availability from "../lib/availability.js";
 import type * as lib_constants from "../lib/constants.js";
@@ -22,6 +23,7 @@ import type * as lib_signing from "../lib/signing.js";
 import type * as lib_validators from "../lib/validators.js";
 import type * as loans from "../loans.js";
 import type * as operator from "../operator.js";
+import type * as outbox from "../outbox.js";
 import type * as tools from "../tools.js";
 import type * as users from "../users.js";
 
@@ -33,6 +35,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
+  crons: typeof crons;
   "lib/audit": typeof lib_audit;
   "lib/availability": typeof lib_availability;
   "lib/constants": typeof lib_constants;
@@ -46,6 +49,7 @@ declare const fullApi: ApiFromModules<{
   "lib/validators": typeof lib_validators;
   loans: typeof loans;
   operator: typeof operator;
+  outbox: typeof outbox;
   tools: typeof tools;
   users: typeof users;
 }>;

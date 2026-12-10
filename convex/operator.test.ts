@@ -1,7 +1,9 @@
 import { expect, test } from "vitest";
 import { internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
+import { notificationsPaused } from "./lib/notify";
 import { initTest } from "./test.setup";
-import { expectFail, makeAdmin, signUp } from "./test.helpers";
+import { expectFail, makeAdmin, signUp, type Tester } from "./test.helpers";
 
 test("grantAdmin sets role admin and writes the audit", async () => {
   const t = initTest();
@@ -154,4 +156,107 @@ test("revokeAdmin fails NOT_FOUND for an unknown email", async () => {
     t.mutation(internal.operator.revokeAdmin, { email: "nobody@example.com" }),
     "NOT_FOUND",
   );
+});
+
+// ---- pausing the notifications --------------------------------------------------------------
+
+const settings = (t: Tester) =>
+  t.run((ctx) => ctx.db.query("automationSettings").collect());
+const auditRows = (t: Tester) => t.run((ctx) => ctx.db.query("auditLog").collect());
+
+test("pauseNotifications holds every notification and writes one audit row", async () => {
+  const t = initTest();
+  expect(await t.run((ctx) => notificationsPaused(ctx))).toBe(false);
+
+  await t.mutation(internal.operator.pauseNotifications, {});
+
+  expect(await t.run((ctx) => notificationsPaused(ctx))).toBe(true);
+  expect(await settings(t)).toMatchObject([{ notificationsPaused: true }]);
+  const audit = await auditRows(t);
+  expect(audit).toHaveLength(1);
+  expect(audit[0]).toMatchObject({
+    action: "automation.paused",
+    targetType: "automation",
+    targetId: "notifications",
+  });
+  // An operator command has no signed-in actor.
+  expect(audit[0].actorId).toBeUndefined();
+});
+
+test("resumeNotifications lifts the hold and writes one audit row", async () => {
+  const t = initTest();
+  await t.mutation(internal.operator.pauseNotifications, {});
+
+  await t.mutation(internal.operator.resumeNotifications, {});
+
+  expect(await t.run((ctx) => notificationsPaused(ctx))).toBe(false);
+  // The one settings row is changed back, not a second made.
+  expect(await settings(t)).toMatchObject([{ notificationsPaused: false }]);
+  const audit = await auditRows(t);
+  expect(audit.map((row) => row.action)).toEqual([
+    "automation.paused",
+    "automation.resumed",
+  ]);
+  expect(audit[1]).toMatchObject({
+    targetType: "automation",
+    targetId: "notifications",
+  });
+  expect(audit[1].actorId).toBeUndefined();
+});
+
+test("resumeNotifications works when nothing was ever paused, and says so in the audit", async () => {
+  const t = initTest();
+
+  await t.mutation(internal.operator.resumeNotifications, {});
+
+  expect(await t.run((ctx) => notificationsPaused(ctx))).toBe(false);
+  expect(await settings(t)).toMatchObject([{ notificationsPaused: false }]);
+  expect((await auditRows(t)).map((row) => row.action)).toEqual([
+    "automation.resumed",
+  ]);
+});
+
+test("pausing twice keeps one settings row, and each command is audited", async () => {
+  const t = initTest();
+
+  await t.mutation(internal.operator.pauseNotifications, {});
+  await t.mutation(internal.operator.pauseNotifications, {});
+
+  expect(await settings(t)).toMatchObject([{ notificationsPaused: true }]);
+  expect(await auditRows(t)).toHaveLength(2);
+});
+
+// A held row goes back to waiting when the hold is lifted. With the automation switched off here,
+// that is all that can happen: nothing is queued for sending.
+test("resumeNotifications puts held rows back to pending, and leaves the others as they are", async () => {
+  const t = initTest();
+  const { userId } = await signUp(t, {
+    subject: "user_ada",
+    name: "Ada Lovelace",
+    email: "ada@lendloop.test",
+  });
+  const row = (status: Doc<"outbox">["status"]) =>
+    t.run((ctx) =>
+      ctx.db.insert("outbox", {
+        eventId: crypto.randomUUID(),
+        type: "approved",
+        recipientId: userId,
+        status,
+        attempts: 0,
+      }),
+    );
+  const held = await row("paused");
+  const delivered = await row("delivered");
+  const failed = await row("failed");
+  const skipped = await row("skipped");
+  await t.mutation(internal.operator.pauseNotifications, {});
+
+  await t.mutation(internal.operator.resumeNotifications, {});
+
+  const status = async (id: Id<"outbox">) =>
+    (await t.run((ctx) => ctx.db.get(id)))?.status;
+  expect(await status(held)).toBe("pending");
+  expect(await status(delivered)).toBe("delivered");
+  expect(await status(failed)).toBe("failed");
+  expect(await status(skipped)).toBe("skipped");
 });

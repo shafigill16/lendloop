@@ -2,6 +2,7 @@ import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { LoanEventType } from "./constants";
 import { recipientRole } from "./events";
+import { isSecretConfigured } from "./signing";
 
 // What an email is made of, and the limits on sending them. Nothing here sends anything: it builds
 // the payload for one queued notification and keeps the counts the limits are checked against.
@@ -168,4 +169,22 @@ export async function countEmail(ctx: MutationCtx, day: string): Promise<void> {
 export async function notificationsPaused(ctx: QueryCtx): Promise<boolean> {
   const settings = await ctx.db.query("automationSettings").first();
   return settings?.notificationsPaused ?? false;
+}
+
+const isSet = (value: string | undefined): value is string =>
+  value !== undefined && value.trim() !== "";
+
+// Whether the link to n8n is set up: the address of its webhooks and the address of this app are
+// there, and so are both signing secrets, each exactly 64 lowercase hex digits. The signing code
+// will sign with any text it is given, so every place that sends asks this first. With any one of
+// the four missing, nothing is queued for sending and nothing is sent, and what is waiting stays
+// waiting. It is read from the deployment's settings each time, so setting or clearing one takes
+// effect at once.
+export function automationConfigured(): boolean {
+  return (
+    isSet(process.env.N8N_WEBHOOK_BASE_URL) &&
+    isSet(process.env.APP_URL) &&
+    isSecretConfigured(process.env.LENDLOOP_TO_N8N_SECRET) &&
+    isSecretConfigured(process.env.N8N_TO_LENDLOOP_SECRET)
+  );
 }

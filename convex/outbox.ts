@@ -1,0 +1,266 @@
+import { v } from "convex/values";
+import { internal } from "./_generated/api";
+import type { Id } from "./_generated/dataModel";
+import {
+  internalAction,
+  internalMutation,
+  type MutationCtx,
+} from "./_generated/server";
+import { todayUtc } from "./lib/dates";
+import {
+  EMAIL_DAILY_CAP,
+  MAX_ATTEMPTS,
+  REQUEST_TIMEOUT_MS,
+  RETRY_DELAYS_MS,
+  automationConfigured,
+  buildNotification,
+  countEmail,
+  emailsSentOn,
+  notificationsPaused,
+  type NotificationPayload,
+} from "./lib/notify";
+import { isSecretConfigured, signedHeaders } from "./lib/signing";
+
+// Sending the outbox to n8n. An event queues one row, and `deliver` makes one try at sending it:
+// `claim` decides whether the row is to be sent at all, `postToN8n` sends it, signed, and
+// `recordAttempt` writes down how it went and queues the next try. A failed try waits 1 minute, 5
+// minutes, 30 minutes and then 2 hours, and the fifth gives up. Every try is a scheduled run of its
+// own, so nothing sits waiting inside a function. Rows that were queued before the link to n8n was
+// set up, and tries that were lost, are picked up again by `sweep`.
+
+// The path of n8n's webhook for loan events, under the address in N8N_WEBHOOK_BASE_URL.
+const LOAN_EVENT_PATH = "lendloop-loan-event";
+
+// The sweep takes a row once the time of its next try, or of its queueing when it has had no try,
+// is more than this long ago.
+const SWEEP_AFTER_MS = 15 * 60_000;
+
+// The most rows one run of the sweep puts back in the queue. The oldest go first.
+const SWEEP_BATCH = 50;
+
+// Schedules one try at sending a row, after `delayMs`. With the automation not set up it does
+// nothing: the row waits as pending, and the sweep sends it once the automation is on.
+export async function queueDelivery(
+  ctx: MutationCtx,
+  outboxId: Id<"outbox">,
+  delayMs = 0,
+): Promise<void> {
+  if (!automationConfigured()) return;
+  await ctx.scheduler.runAfter(delayMs, internal.outbox.deliver, { outboxId });
+}
+
+// What `claim` hands to the try that follows it.
+type Claimed = { payload: NotificationPayload; url: string };
+
+// Starts a try at sending a row. It returns what is to be sent, or null when nothing is to be sent
+// now: the row is not waiting any more, the automation is not set up, or the row has been held,
+// skipped or turned away by the day's limit, which leaves it that way. Otherwise the email is taken
+// off the day's allowance, whatever becomes of the request, since a request that timed out may still
+// have been sent. Only `recordAttempt` counts the try itself, once it has an answer.
+export const claim = internalMutation({
+  args: { outboxId: v.id("outbox") },
+  handler: async (ctx, { outboxId }): Promise<Claimed | null> => {
+    const row = await ctx.db.get(outboxId);
+    if (row === null || row.status !== "pending") return null;
+
+    const baseUrl = process.env.N8N_WEBHOOK_BASE_URL;
+    const appUrl = process.env.APP_URL;
+    // Nothing is held, skipped or counted: a row that waits for the automation is still waiting.
+    if (!automationConfigured() || baseUrl === undefined || appUrl === undefined) {
+      return null;
+    }
+
+    if (await notificationsPaused(ctx)) {
+      await ctx.db.patch(row._id, { status: "paused" });
+      return null;
+    }
+
+    // The payload is made again for every try, so a change to the person's name or address since
+    // the last one is what is sent. Someone who can no longer be written to ends the row.
+    const built = await buildNotification(ctx, row, appUrl);
+    if ("skip" in built) {
+      await ctx.db.patch(row._id, { status: "skipped", skipReason: built.skip });
+      return null;
+    }
+
+    const now = Date.now();
+    const today = todayUtc(now);
+    if ((await emailsSentOn(ctx, today)) >= EMAIL_DAILY_CAP) {
+      await ctx.db.patch(row._id, {
+        status: "skipped",
+        skipReason: "daily_limit",
+      });
+      return null;
+    }
+    await countEmail(ctx, today);
+    await ctx.db.patch(row._id, { lastAttemptAt: now });
+
+    return {
+      payload: built.payload,
+      // One slash between the address and the path, whether or not the address ends in one.
+      url: `${baseUrl.replace(/\/$/, "")}/${LOAN_EVENT_PATH}`,
+    };
+  },
+});
+
+// How a request went. The error is one of a few fixed phrases, never anything n8n or the network
+// said, since that can hold addresses and names.
+type SendResult = { ok: true } | { ok: false; error: string };
+
+// The one place the time limit on a request is made, so it is easy to swap. AbortSignal.timeout is
+// the standard call, and the local Convex runtime has it (checked by running a request against an
+// address that does not answer). If the hosted runtime turns out not to, replace the body with an
+// AbortController that a timer aborts.
+function requestSignal(): AbortSignal {
+  return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+}
+
+function describeFailure(error: unknown): string {
+  const name =
+    typeof error === "object" && error !== null && "name" in error
+      ? error.name
+      : undefined;
+  // Running out of time is what the signal ends a request with. Convex's runtime calls that an
+  // AbortError, where the standard says TimeoutError, so both count.
+  return name === "TimeoutError" || name === "AbortError"
+    ? "timeout"
+    : "network error";
+}
+
+// Sends one payload to n8n, signed with the secret for requests in that direction, and says how it
+// went: a 2xx answer is a success, any other is `HTTP <status>`, and a request that fails is
+// `timeout` or `network error`. It does not throw. The answer's body is never read.
+export async function postToN8n(
+  url: string,
+  payload: NotificationPayload,
+  secret: string | undefined,
+): Promise<SendResult> {
+  // The signing code signs with any text it is given, so a secret that is not set properly stops
+  // the request here, before anything is made.
+  if (!isSecretConfigured(secret)) return { ok: false, error: "not configured" };
+  try {
+    const body = JSON.stringify(payload);
+    const signature = await signedHeaders(
+      secret,
+      { method: "POST", path: new URL(url).pathname, body },
+      Date.now(),
+    );
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...signature },
+      body,
+      signal: requestSignal(),
+    });
+    return response.ok
+      ? { ok: true }
+      : { ok: false, error: `HTTP ${response.status}` };
+  } catch (error) {
+    return { ok: false, error: describeFailure(error) };
+  }
+}
+
+// One try at sending a row: claim it, send it, write down how it went. The scheduled run that
+// `queueDelivery` makes.
+export const deliver = internalAction({
+  args: { outboxId: v.id("outbox") },
+  // The return type is written out because this action calls functions of its own module through
+  // `internal`. Left to be worked out, TypeScript finds the type of each depends on the other.
+  handler: async (ctx, { outboxId }): Promise<void> => {
+    const claimed = await ctx.runMutation(internal.outbox.claim, { outboxId });
+    if (claimed === null) return;
+    const result = await postToN8n(
+      claimed.url,
+      claimed.payload,
+      process.env.LENDLOOP_TO_N8N_SECRET,
+    );
+    await ctx.runMutation(internal.outbox.recordAttempt, { outboxId, ...result });
+  },
+});
+
+// Writes down how a try went. A success ends the row as delivered. A failure leaves it pending
+// with the error and the time of the next try, which it queues, unless it was the fifth, which
+// ends the row as failed. A row that is not waiting any more takes no answer: another run settled
+// it first, and a late failure must not undo a delivery or count one more try.
+export const recordAttempt = internalMutation({
+  args: {
+    outboxId: v.id("outbox"),
+    ok: v.boolean(),
+    error: v.optional(v.string()),
+  },
+  handler: async (ctx, { outboxId, ok, error }): Promise<void> => {
+    const row = await ctx.db.get(outboxId);
+    if (row === null || row.status !== "pending") return;
+
+    const now = Date.now();
+    const attempts = row.attempts + 1;
+    if (ok) {
+      await ctx.db.patch(row._id, {
+        attempts,
+        status: "delivered",
+        deliveredAt: now,
+        nextAttemptAt: undefined,
+      });
+    } else if (attempts >= MAX_ATTEMPTS) {
+      await ctx.db.patch(row._id, {
+        attempts,
+        status: "failed",
+        lastError: error,
+        nextAttemptAt: undefined,
+      });
+    } else {
+      // The wait after the first failure is the first of the four, and so on.
+      const wait = RETRY_DELAYS_MS[attempts - 1];
+      await ctx.db.patch(row._id, {
+        attempts,
+        lastError: error,
+        nextAttemptAt: now + wait,
+      });
+      await queueDelivery(ctx, row._id, wait);
+    }
+  },
+});
+
+// Puts rows that have been waiting too long back in the queue: rows queued before the automation
+// was set up, and tries that were lost on the way. A row is waiting too long once its next try, or
+// its queueing when it has had no try, is more than 15 minutes ago. It runs every 10 minutes (see
+// crons.ts) and does nothing while the automation is not set up.
+export const sweep = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<void> => {
+    if (!automationConfigured()) return;
+    const overdueBefore = Date.now() - SWEEP_AFTER_MS;
+    const waiting = ctx.db
+      .query("outbox")
+      .withIndex("by_status", (q) => q.eq("status", "pending"));
+    let queued = 0;
+    // Oldest first, and the loop ends as soon as the batch is full, so a long line of rows that
+    // are not overdue yet is not read to the end.
+    for await (const row of waiting) {
+      if ((row.nextAttemptAt ?? row._creationTime) >= overdueBefore) continue;
+      await queueDelivery(ctx, row._id);
+      queued++;
+      if (queued === SWEEP_BATCH) break;
+    }
+  },
+});
+
+// Puts every held row back to pending and queues it. Shared by `release` and by the operator's
+// resume, which flips the switch first.
+export async function releasePaused(ctx: MutationCtx): Promise<void> {
+  const held = await ctx.db
+    .query("outbox")
+    .withIndex("by_status", (q) => q.eq("status", "paused"))
+    .collect();
+  for (const row of held) {
+    await ctx.db.patch(row._id, { status: "pending" });
+    await queueDelivery(ctx, row._id);
+  }
+}
+
+// `releasePaused` as a function of its own, to run from the command line or the dashboard.
+export const release = internalMutation({
+  args: {},
+  handler: async (ctx): Promise<void> => {
+    await releasePaused(ctx);
+  },
+});
