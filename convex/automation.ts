@@ -18,7 +18,9 @@ import {
   isSeedAddress,
   notificationKey,
   notificationsPaused,
+  settingUrl,
 } from "./lib/notify";
+import { cleanText } from "./lib/text";
 import { postToN8n, webhookUrl } from "./outbox";
 
 // What n8n asks of the app and tells it, behind the signed endpoints in http.ts: which loans are
@@ -27,13 +29,11 @@ import { postToN8n, webhookUrl } from "./outbox";
 // request that goes the other way is at the end: an admin's "run the reminders now"
 // (automationAdmin.ts), which is sent to n8n from here.
 
-// The longest text kept from n8n, in characters. Anything past it is cut off.
-const MAX_TEXT = 500;
-
-// Text from n8n as it is kept: trimmed, and no longer than the limit. Nothing at all when there
-// is nothing left of it.
+// Text from n8n as it is kept (`cleanText`: addresses hidden, trimmed, cut to 500 characters). Nothing
+// at all when there is nothing left of it. The endpoints clean what they pass on, and this does it
+// again for the other callers these functions have, such as the operator.
 function clean(text: string | undefined): string | undefined {
-  const kept = text?.trim().slice(0, MAX_TEXT);
+  const kept = text === undefined ? "" : cleanText(text);
   return kept === "" ? undefined : kept;
 }
 
@@ -77,13 +77,15 @@ function mostOverdueFirst(a: Doc<"loans">, b: Doc<"loans">): number {
 // approved, not back and past its last day, whose borrower can be emailed and has not been sent
 // today's reminder. A reminder that failed is still due, so n8n can try it again. At most what is
 // left of today's emails are returned, and the rest are counted, not listed. While notifications
-// are paused nothing is due. Null when the address of the app is not set, since a reminder would
-// have no link to point at.
+// are paused nothing is due. Null when the address of the app is not set (or is not an http or https
+// address), since a reminder would have no link to point at.
 export const dueReminders = internalQuery({
   args: { today: v.string() },
   handler: async (ctx, { today }): Promise<DueReminders | null> => {
-    const appUrl = process.env.APP_URL?.trim();
-    if (!appUrl) return null;
+    // The same address, in the same form, as the links of the notifications: one slash between it and
+    // the path.
+    const base = settingUrl(process.env.APP_URL);
+    if (base === undefined) return null;
 
     if (await notificationsPaused(ctx)) {
       return { date: today, paused: true, reminders: [], heldBackForLimit: 0 };
@@ -120,8 +122,6 @@ export const dueReminders = internalQuery({
       0,
       EMAIL_DAILY_CAP - (await emailsSentOn(ctx, today)),
     );
-    // The same link the notifications carry: one slash between the address and the path.
-    const base = appUrl.replace(/\/+$/, "");
     const reminders = await Promise.all(
       due
         .slice(0, room)
@@ -240,10 +240,25 @@ async function saveOutcome(
   return false;
 }
 
+// Notes when n8n first reported on an email that was handed to it, sent or failed alike. The health
+// reads that to tell an email n8n has dealt with from one it took and lost. A later report leaves the
+// time as it was, and a reminder, which has no row in the outbox, has nothing to mark.
+async function markReported(
+  ctx: MutationCtx,
+  outboxId: Id<"outbox"> | undefined,
+): Promise<void> {
+  if (outboxId === undefined) return;
+  const row = await ctx.db.get(outboxId);
+  if (row !== null && row.reportedAt === undefined) {
+    await ctx.db.patch(row._id, { reportedAt: Date.now() });
+  }
+}
+
 // Records how a notification or a reminder went. "recorded" when the record was made or changed,
 // "duplicate" when it was already known, and "not_found" for an event or a loan that is not there.
 // A notification was counted against the day's emails when it was claimed, so only a reminder is
-// counted here, once, on the day its result comes in, and only when it has just become sent.
+// counted here, once, on the day its result comes in, and only when it has just become sent. Any
+// report on a notification marks the email's row as reported, even one that is a duplicate.
 export const recordResult = internalMutation({
   args: resultArgs,
   handler: async (
@@ -252,6 +267,7 @@ export const recordResult = internalMutation({
   ): Promise<"recorded" | "duplicate" | "not_found"> => {
     const subject = await subjectOf(ctx, result);
     if (subject === null) return "not_found";
+    await markReported(ctx, subject.outboxId);
 
     // A send carries no error, whatever was posted with it.
     const error = result.outcome === "failed" ? clean(result.error) : undefined;
@@ -317,7 +333,7 @@ export const triggerReminders = internalAction({
   // The return type is written out because this action calls functions of its own module through
   // `internal`. Left to be worked out, TypeScript finds the type of each depends on the other.
   handler: async (ctx, { requestedAt }): Promise<void> => {
-    const baseUrl = process.env.N8N_WEBHOOK_BASE_URL;
+    const baseUrl = settingUrl(process.env.N8N_WEBHOOK_BASE_URL);
     const result =
       automationConfigured() && baseUrl !== undefined
         ? await postToN8n(

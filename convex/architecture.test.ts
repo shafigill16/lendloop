@@ -256,3 +256,106 @@ test("the scan ignores comments and exports that are not functions", () => {
   `;
   expect(findViolations("loans", source)).toEqual([]);
 });
+
+// The routes n8n calls back on are open to the internet. Each one is made with `signed` in http.ts,
+// which checks the signature before the route runs. A route built with an httpAction() of its own would
+// skip that check, so the file may hold one httpAction() call, and it has to be inside `signed`.
+function findHttpProblems(source: string): string[] {
+  const code = stripComments(source);
+  const calls = [...code.matchAll(/\bhttpAction(?:Generic)?\s*\(/g)].map(
+    (call) => call.index,
+  );
+  const problems: string[] = [];
+  if (calls.length !== 1) {
+    problems.push(`expected exactly one httpAction( call, found ${calls.length}`);
+  }
+
+  const start = code.indexOf("function signed(");
+  if (start < 0) return [...problems, "there is no function signed("];
+  // The function runs to the first line after it that is only a closing brace, indented as the line
+  // it starts on is.
+  const indent = code.slice(code.lastIndexOf("\n", start) + 1).match(/^[ \t]*/)![0];
+  const end = code.indexOf(`\n${indent}}`, start);
+  if (end < 0) return [...problems, "the end of function signed( could not be found"];
+  if (calls.some((at) => at < start || at > end)) {
+    problems.push("an httpAction( call is outside function signed(");
+  }
+  return problems;
+}
+
+test("http.ts builds every route with the one httpAction() that is in `signed`, which checks the signature", () => {
+  expect(
+    findHttpProblems(readFileSync(`${convexDir}http.ts`, "utf8")),
+  ).toEqual([]);
+});
+
+const SIGNED = `
+  function signed(handle) {
+    return httpAction(async (ctx, request) => handle(ctx));
+  }
+`;
+const ROUTE = (builder: string) => `
+  http.route({
+    path: "/open",
+    method: "GET",
+    handler: ${builder}(async () => reply(200, {})),
+  });
+`;
+
+test("the check on http.ts accepts a file with its one httpAction() inside signed", () => {
+  expect(findHttpProblems(SIGNED + ROUTE("signed"))).toEqual([]);
+});
+
+test.each([
+  {
+    what: "a route made with an httpAction() of its own",
+    source: SIGNED + ROUTE("httpAction"),
+    problem: "expected exactly one httpAction( call, found 2",
+  },
+  {
+    what: "a route made with the generic httpAction",
+    source: SIGNED + ROUTE("httpActionGeneric"),
+    problem: "expected exactly one httpAction( call, found 2",
+  },
+  {
+    what: "the only httpAction() outside signed",
+    source: `
+      function signed(handle) {
+        return handle;
+      }
+    ${ROUTE("httpAction")}`,
+    problem: "an httpAction( call is outside function signed(",
+  },
+  {
+    what: "no httpAction() at all",
+    source: `
+      function signed(handle) {
+        return handle;
+      }
+    `,
+    problem: "expected exactly one httpAction( call, found 0",
+  },
+  {
+    what: "no function signed(",
+    source: ROUTE("httpAction"),
+    problem: "there is no function signed(",
+  },
+  {
+    what: "a function signed( whose end cannot be found",
+    source: "function signed(handle) { return httpAction(handle); }",
+    problem: "the end of function signed( could not be found",
+  },
+])("the check on http.ts flags $what", ({ source, problem }) => {
+  expect(findHttpProblems(source)).toContain(problem);
+});
+
+test("the check on http.ts ignores an httpAction( that is only in a comment", () => {
+  const source = `
+    // A route with its own httpAction( would skip the signature check.
+    /* httpAction( */
+    function signed(handle) {
+      return httpAction(async (ctx, request) => handle(ctx));
+    }
+  `;
+  expect(findHttpProblems(source)).toEqual([]);
+});

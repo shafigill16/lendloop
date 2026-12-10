@@ -14,6 +14,7 @@ import {
   emailsSentOn,
   isSeedAddress,
   notificationsPaused,
+  settingUrl,
   templateFor,
   type NotificationPayload,
   type NotificationTemplate,
@@ -466,6 +467,32 @@ test("countEmail adds to one row for the day, and emailsSentOn reads it", async 
   expect(await days()).toHaveLength(2);
 });
 
+// ---- the addresses in the settings ------------------------------------------------------
+
+// Every place that reads the address of n8n or of this app reads it through `settingUrl`, so they all
+// get the same value: no spaces or newline from pasting it, no slash at the end, and only an
+// address that starts with http:// or https://.
+test.each([
+  { given: "http://localhost:3000", used: "http://localhost:3000" },
+  { given: "https://lendloop.test/app", used: "https://lendloop.test/app" },
+  { given: "http://localhost:3000/", used: "http://localhost:3000" },
+  { given: "http://localhost:3000///", used: "http://localhost:3000" },
+  { given: "  http://localhost:3000 \n", used: "http://localhost:3000" },
+  { given: "\thttps://lendloop.test/app/\r\n", used: "https://lendloop.test/app" },
+  // Not an address that can be written to, so the setting counts as not set.
+  { given: undefined, used: undefined },
+  { given: "", used: undefined },
+  { given: "   \n", used: undefined },
+  { given: "localhost:3000", used: undefined },
+  { given: "//localhost:3000", used: undefined },
+  { given: "ftp://localhost/webhook", used: undefined },
+  { given: "http://", used: undefined },
+  { given: "https:///", used: undefined },
+  { given: "see the dashboard", used: undefined },
+])("the setting $given is used as $used", ({ given, used }) => {
+  expect(settingUrl(given)).toBe(used);
+});
+
 // ---- the pause switch -------------------------------------------------------------------
 
 test("notificationsPaused is false until a row says otherwise", async () => {
@@ -483,6 +510,20 @@ test("notificationsPaused is false until a row says otherwise", async () => {
 });
 
 // ---- the tables -------------------------------------------------------------------------
+
+// The time n8n first reported on an email is a field that rows from before it existed do not have,
+// so a row without it has to be as good as one with it.
+test("an outbox row takes the time n8n reported on it, and a row without one is as valid", async () => {
+  const { t, loan } = await oneLoan();
+  const row = await queue(t, "approved", loan);
+  expect(row).not.toHaveProperty("reportedAt");
+
+  await t.run((ctx) => ctx.db.patch(row._id, { reportedAt: 1_786_000_000_000 }));
+  expect((await t.run((ctx) => ctx.db.get(row._id)))?.reportedAt).toBe(1_786_000_000_000);
+
+  await t.run((ctx) => ctx.db.patch(row._id, { reportedAt: undefined }));
+  expect(await t.run((ctx) => ctx.db.get(row._id))).not.toHaveProperty("reportedAt");
+});
 
 test("the automation tables take the rows the delivery code will write, and are read through their indexes", async () => {
   const { t, owner, loan } = await oneLoan();

@@ -61,6 +61,9 @@ beforeEach(() => {
   fetchMock.mockReset();
   fetchMock.mockImplementation(answer(200));
   vi.stubGlobal("fetch", fetchMock);
+  // A failed request to n8n is written to the log. Here it is only kept out of the test output
+  // (outbox.test.ts looks at what is logged).
+  vi.spyOn(console, "warn").mockImplementation(() => {});
   configure();
 });
 
@@ -397,6 +400,7 @@ const EMPTY_HEALTH = {
   emailsToday: 0,
   emailCap: 80,
   counts: { pending: 0, delivered: 0, failed: 0, paused: 0, skipped: 0 },
+  awaitingReport: 0,
   failed: [],
   errors: [],
   lastReminderAt: null,
@@ -474,6 +478,91 @@ test("counts hold the number of rows in each status", async () => {
     paused: 1,
     skipped: 2,
   });
+});
+
+// n8n takes a request and answers at once, and tells the app how the email went later. If that word
+// never comes (n8n lost the run, or could not reach the app) the email reads as handed over and fine
+// for ever, so the health counts the ones that have had no word 15 minutes after the handing over.
+// A row from before the mark existed has none, and is counted like any other.
+const awaiting = async (as: Tester) => (await health(as)).awaitingReport;
+
+test("awaitingReport counts the emails handed to n8n 15 minutes ago or more that n8n has not reported on", async () => {
+  const { t, ada, root } = await board();
+
+  await addRow(t, ada.userId, { deliveredAt: minutesAgo(14) });
+  expect(await awaiting(root.as)).toBe(0);
+
+  // Fifteen minutes is old enough.
+  await addRow(t, ada.userId, { deliveredAt: minutesAgo(15) });
+  expect(await awaiting(root.as)).toBe(1);
+  await addRow(t, ada.userId, { deliveredAt: minutesAgo(16) });
+  expect(await awaiting(root.as)).toBe(2);
+  await addRow(t, ada.userId, { deliveredAt: minutesAgo(3 * 24 * 60) });
+  expect(await awaiting(root.as)).toBe(3);
+
+  // As time goes on, the one that was 14 minutes old is counted too.
+  vi.advanceTimersByTime(2 * MINUTE);
+  expect(await awaiting(root.as)).toBe(4);
+});
+
+test("awaitingReport leaves out an email n8n has reported on, and rows that are not handed over", async () => {
+  const { t, ada, root } = await board();
+  const old = minutesAgo(60);
+  // Reported on already, whichever way it went.
+  await addRow(t, ada.userId, { deliveredAt: old, reportedAt: minutesAgo(30) });
+  // Not delivered, so not handed to n8n, whatever else the row says.
+  await addRow(t, ada.userId, { status: "pending", attempts: 1, deliveredAt: old });
+  await addRow(t, ada.userId, { status: "failed", attempts: 5, deliveredAt: old });
+  await addRow(t, ada.userId, { status: "paused", attempts: 0, deliveredAt: old });
+  await addRow(t, ada.userId, { status: "skipped", skipReason: "daily_limit", attempts: 0 });
+  // Delivered, but with no time for it: its age cannot be told, so it is not counted.
+  await addRow(t, ada.userId, { status: "delivered" });
+  expect(await awaiting(root.as)).toBe(0);
+
+  await addRow(t, ada.userId, { deliveredAt: old });
+  expect(await awaiting(root.as)).toBe(1);
+});
+
+test.each(["sent", "failed"] as const)(
+  "a report that an email %s is the word back: it is no longer awaited, and the first word is the one that counts",
+  async (outcome) => {
+    const { t, ada, root } = await board();
+    const row = await addRow(t, ada.userId, { deliveredAt: minutesAgo(30) });
+    expect(row.reportedAt).toBeUndefined();
+    expect(await awaiting(root.as)).toBe(1);
+
+    await reportResult(t, row.eventId, outcome, outcome === "failed" ? "Resend said no" : undefined);
+
+    const reported = await rowFor(t, row._id);
+    // The time of the report, to within the few milliseconds the test runner's own clock moves on.
+    expect(Math.abs(reported.reportedAt! - Date.now())).toBeLessThanOrEqual(5);
+    expect(await awaiting(root.as)).toBe(0);
+
+    // The same report again, and the other outcome after it, an hour later: nothing changes.
+    vi.setSystemTime(new Date("2026-12-10T13:00:00Z"));
+    await reportResult(t, row.eventId, outcome);
+    await reportResult(t, row.eventId, outcome === "sent" ? "failed" : "sent");
+    expect((await rowFor(t, row._id)).reportedAt).toBe(reported.reportedAt);
+  },
+);
+
+test("a report about a reminder, or about an email that is not there, marks no row", async () => {
+  const scene = await board();
+  const { t, ada, root } = scene;
+  const row = await addRow(t, ada.userId, { deliveredAt: minutesAgo(30) });
+  const loanId = await addLoan(t, scene);
+
+  await reportReminder(t, loanId, "sent");
+  expect(
+    await t.mutation(internal.automation.recordResult, {
+      kind: "notification",
+      eventId: "nobody-sent-this",
+      outcome: "sent",
+    }),
+  ).toBe("not_found");
+
+  expect((await rowFor(t, row._id)).reportedAt).toBeUndefined();
+  expect(await awaiting(root.as)).toBe(1);
 });
 
 // A drill, a loan on it, and the three kinds of email an admin can send again, each at a time that
@@ -941,6 +1030,28 @@ test("an email sent again has no old failure on file, so it reads as handed over
   ).toEqual(["Request email to Ada handed to the automation"]);
 });
 
+// The report of the earlier try says nothing of the new one, so the mark that n8n reported goes with
+// it: the new send is awaited like any other, and a report of it marks the row again.
+test("an email sent again is awaited again: the mark that n8n reported goes, and returns with the new report", async () => {
+  const { t, root, row } = await anEmailThatCouldNotBeSent();
+  expect((await rowFor(t, row._id)).reportedAt).toEqual(expect.any(Number));
+
+  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+
+  expect(await rowFor(t, row._id)).not.toHaveProperty("reportedAt");
+  await settle(t);
+  expect(await rowFor(t, row._id)).toMatchObject({ status: "delivered", attempts: 1 });
+  expect(await awaiting(root.as)).toBe(0);
+  // Fifteen minutes on, with no word from n8n about the new send.
+  vi.advanceTimersByTime(16 * MINUTE);
+  expect(await awaiting(root.as)).toBe(1);
+
+  await reportResult(t, row.eventId, "sent");
+
+  expect((await rowFor(t, row._id)).reportedAt).toEqual(expect.any(Number));
+  expect(await awaiting(root.as)).toBe(0);
+});
+
 test("n8n's report of the new send is a record of its own, and the one on file", async () => {
   const { t, ada, root, row } = await anEmailThatCouldNotBeSent();
   await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
@@ -1012,15 +1123,30 @@ test("sending an email again deletes the failure on file for it, even when the r
   expect(await resultsFor(t, row)).toEqual([]);
 });
 
-test("a report that the email was sent is not deleted when it is sent again", async () => {
+// n8n can be slow. This app gives up on its answer and tries five times, so the row fails, and n8n
+// goes on to send the email and says so. Sending that email again would be a second real email, under
+// a new key that the email service would not take for a repeat. So it is refused, and the report that
+// it was sent stays as it was.
+test("an email that failed outright and that n8n then reported sent is not sent again", async () => {
   const { t, root, row } = await aFailedEmail();
   await reportResult(t, row.eventId, "sent");
+  // The row as n8n's report left it, which is what the refusal has to leave it as.
+  const reported = await rowFor(t, row._id);
+  const reports = await resultsFor(t, row);
+  const queued = (await scheduled(t)).length;
 
-  await root.as.mutation(api.automationAdmin.retry, { outboxId: row._id });
+  const message = await expectFail(
+    root.as.mutation(api.automationAdmin.retry, { outboxId: row._id }),
+    "CONFLICT",
+  );
 
-  expect(await resultsFor(t, row)).toEqual([
-    expect.objectContaining({ outcome: "sent" }),
-  ]);
+  expect(message).toBe("That email was already sent.");
+  expect(await rowFor(t, row._id)).toEqual(reported);
+  expect(await resultsFor(t, row)).toEqual(reports);
+  expect(reports).toEqual([expect.objectContaining({ outcome: "sent" })]);
+  expect(await auditRows(t)).toEqual([]);
+  expect(await scheduled(t)).toHaveLength(queued);
+  expect(await emailsOn(t, TODAY)).toBe(1);
 });
 
 test("an admin sends an email that the day's limit turned away again, once there is room", async () => {
@@ -1054,6 +1180,17 @@ test.each<{ what: string; fields: RowFields; result?: "sent" | "failed" }>([
   },
   { what: "handed to n8n with no result yet", fields: { status: "delivered" } },
   { what: "reported sent", fields: { status: "delivered" }, result: "sent" },
+  // A report that it was sent decides it, whatever the row says: the email went.
+  {
+    what: "failed outright and then reported sent",
+    fields: { status: "failed", attempts: 5, lastError: "timeout" },
+    result: "sent",
+  },
+  {
+    what: "turned away by the day's limit and then reported sent",
+    fields: { status: "skipped", skipReason: "daily_limit", attempts: 0 },
+    result: "sent",
+  },
   { what: "on hold while notifications are paused", fields: { status: "paused", attempts: 0 } },
   {
     what: "skipped for a demo account",
@@ -1065,8 +1202,10 @@ test.each<{ what: string; fields: RowFields; result?: "sent" | "failed" }>([
   },
 ])("an email that is $what is not sent again", async ({ fields, result }) => {
   const { t, ada, root } = await board();
-  const row = await addRow(t, ada.userId, fields);
-  if (result !== undefined) await reportResult(t, row.eventId, result);
+  const added = await addRow(t, ada.userId, fields);
+  if (result !== undefined) await reportResult(t, added.eventId, result);
+  // As it stands once n8n has reported, which is what the refusal has to leave it as.
+  const row = await rowFor(t, added._id);
 
   await expectFail(
     root.as.mutation(api.automationAdmin.retry, { outboxId: row._id }),
@@ -1276,9 +1415,18 @@ test("running the reminders is written to the audit log", async () => {
   ]);
 });
 
-test("the address of n8n may end in a slash", async () => {
-  configure({ N8N_WEBHOOK_BASE_URL: "http://localhost:5678/webhook/" });
+// A setting that is pasted into the dashboard can bring a space or a newline with it, and an address
+// can end in more than one slash. All of those are taken off, so the address is used as it was meant.
+test.each([
+  { what: "one slash at the end", value: "http://localhost:5678/webhook/" },
+  { what: "two slashes at the end", value: "http://localhost:5678/webhook//" },
+  { what: "a space and a newline after it", value: "http://localhost:5678/webhook \n" },
+  { what: "a slash, then a newline", value: "http://localhost:5678/webhook/\n" },
+  { what: "spaces and a newline round it", value: "\n  http://localhost:5678/webhook/  " },
+])("the address of n8n with $what is the same address", async ({ value }) => {
+  configure({ N8N_WEBHOOK_BASE_URL: value });
   const { t, root } = await board();
+  expect((await health(root.as)).configured).toBe(true);
 
   await root.as.mutation(api.automationAdmin.runReminders, {});
   await settle(t);
@@ -1288,6 +1436,27 @@ test("the address of n8n may end in a slash", async () => {
   expect(
     await signatureOf(0, "/webhook/lendloop-run-reminders", TO_N8N_SECRET),
   ).toEqual({ ok: true });
+  expect(await failures(t)).toEqual([]);
+});
+
+// The scheme is what makes it an address: without one, the setting is not set.
+test.each([
+  { what: "the address of n8n", name: "N8N_WEBHOOK_BASE_URL", value: "localhost:5678/webhook" },
+  { what: "the address of n8n", name: "N8N_WEBHOOK_BASE_URL", value: "ftp://localhost/webhook" },
+  { what: "the address of n8n", name: "N8N_WEBHOOK_BASE_URL", value: "https://" },
+  { what: "the address of the app", name: "APP_URL", value: "localhost:3000" },
+] as const)("$what given as $value is not an address, so nothing is sent, and that is a failure", async ({ name, value }) => {
+  const { t, root } = await board();
+  configure({ [name]: value });
+  expect((await health(root.as)).configured).toBe(false);
+
+  await root.as.mutation(api.automationAdmin.runReminders, {});
+  await settle(t);
+
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(await failures(t)).toEqual([
+    expect.objectContaining({ workflow: "Run reminders now", message: "not configured" }),
+  ]);
 });
 
 test("only an admin can run the reminders", async () => {

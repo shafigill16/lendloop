@@ -209,6 +209,10 @@ describe("verify refuses", () => {
     { what: "a millisecond past 300 seconds after", now: SIGNED_AT + seconds(300) + 1 },
     { what: "a millisecond past 300 seconds before", now: SIGNED_AT - seconds(300) - 1 },
     { what: "a day after it was signed", now: SIGNED_AT + seconds(86_400) },
+    // A clock reading that is not a number is no time at all. Every comparison with it is false, so a
+    // check written as "too far off" would pass it, and the window would be off.
+    { what: "with a clock that reads NaN", now: NaN },
+    { what: "with a clock that reads nothing", now: undefined as unknown as number },
   ])("a good signature read $what: stale", async ({ now }) => {
     expect(await verify(SECRET, received(), now)).toEqual(refused("stale"));
   });

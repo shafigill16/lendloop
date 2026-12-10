@@ -3,6 +3,7 @@ import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
 import { writeAudit } from "./lib/audit";
+import { AWAITING_REPORT_MS } from "./lib/constants";
 import { todayUtc } from "./lib/dates";
 import { fail } from "./lib/errors";
 import { adminMutation, adminQuery, userQuery } from "./lib/functions";
@@ -98,6 +99,10 @@ export type AutomationHealth = {
   emailCap: number;
   // How many outbox rows are in each status.
   counts: Record<Doc<"outbox">["status"], number>;
+  // How many emails were handed to n8n at least 15 minutes ago (AWAITING_REPORT_MS) and have had no
+  // report back, sent or failed. n8n takes a request and reports later, so these are the emails it
+  // may have taken and lost: nothing else would show them.
+  awaitingReport: number;
   // The newest emails an admin can send again, of the three kinds `canSendAgain` allows.
   failed: FailedEmail[];
   errors: WorkflowError[];
@@ -151,8 +156,9 @@ async function emailsN8nCouldNotSend(
 }
 
 // What an admin sees of the automation: whether it is on, how much it has done today, how many rows
-// are in each status, the newest emails to send again, the newest failed runs of the n8n workflows,
-// and when a reminder was last recorded. No address, surname or id of a person is in it.
+// are in each status, how many emails n8n has had for a while with no report back, the newest emails
+// to send again, the newest failed runs of the n8n workflows, and when a reminder was last recorded.
+// No address, surname or id of a person is in it.
 export const health = adminQuery({
   args: {},
   handler: async (ctx): Promise<AutomationHealth> => {
@@ -192,6 +198,16 @@ export const health = adminQuery({
       ),
     );
 
+    // The delivered rows are already read, so this adds no read. A row with no time of delivery cannot
+    // be told the age of, and is left out.
+    const now = Date.now();
+    const awaitingReport = delivered.filter(
+      (row) =>
+        row.reportedAt === undefined &&
+        row.deliveredAt !== undefined &&
+        now - row.deliveredAt >= AWAITING_REPORT_MS,
+    ).length;
+
     const [runs, lastReminder, emailsToday, paused] = await Promise.all([
       ctx.db.query("automationFailures").order("desc").take(LIST_SIZE),
       ctx.db
@@ -214,6 +230,7 @@ export const health = adminQuery({
         paused: held.length,
         skipped: skipped.length,
       },
+      awaitingReport,
       failed: failedEmails,
       errors: runs.map((run) => ({
         id: run._id,
@@ -277,8 +294,11 @@ function auditTarget(row: Doc<"outbox">) {
 // 15 minutes like any other. The failure n8n reported for the earlier try goes too: n8n takes the
 // new request at once, so the row is delivered again within a moment, and a failure still on file
 // would read as the new try's, and list the email for an admin to send a third time, until n8n
-// reports. n8n's report of the new try is then a record of its own. A report that says sent is not
-// touched. An email that is not one of the three kinds `canSendAgain` allows is a CONFLICT.
+// reports. The mark that n8n reported on the row goes with it, so the new send is awaited like any
+// other. n8n's report of the new try is then a record of its own. An email that n8n has reported as
+// sent is a CONFLICT whatever its row says, since n8n can be slow: this app gives up on its answer,
+// the row fails, and n8n sends the email anyway. Sending it again would be a second real email. So is
+// an email that is not one of the three kinds `canSendAgain` allows.
 export const retry = adminMutation({
   args: { outboxId: v.id("outbox") },
   handler: async (ctx, { outboxId }): Promise<null> => {
@@ -287,6 +307,9 @@ export const retry = adminMutation({
       fail("NOT_FOUND", "That email doesn't exist any more.");
     }
     const result = await resultOf(ctx, row);
+    if (result?.outcome === "sent") {
+      fail("CONFLICT", "That email was already sent.");
+    }
     if (!canSendAgain(row, result)) {
       fail(
         "CONFLICT",
@@ -299,8 +322,9 @@ export const retry = adminMutation({
       attempts: 0,
       lastError: undefined,
       skipReason: undefined,
-      // It is waiting again, so it has not been delivered.
+      // It is waiting again, so it has not been delivered, and n8n has not reported on the new send.
       deliveredAt: undefined,
+      reportedAt: undefined,
       nextAttemptAt: Date.now(),
       retries: (row.retries ?? 0) + 1,
     });

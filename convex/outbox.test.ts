@@ -50,12 +50,18 @@ const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
 const answer = (status: number, body: string | null = null) => async () =>
   new Response(body, { status });
 
+// A failed request to n8n is written to the log (see `postToN8n`). It is kept out of the test output,
+// and the tests that care what is logged look at it here.
+const spyOnWarn = () => vi.spyOn(console, "warn").mockImplementation(() => {});
+let warn: ReturnType<typeof spyOnWarn>;
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(NOW));
   fetchMock.mockReset();
   fetchMock.mockImplementation(answer(200));
   vi.stubGlobal("fetch", fetchMock);
+  warn = spyOnWarn();
   configure();
 });
 
@@ -177,7 +183,21 @@ test.each<{
     what: "the address of n8n is blank",
     change: { N8N_WEBHOOK_BASE_URL: "  " },
   },
+  // Without http:// or https:// in front it is not an address that can be sent to.
+  {
+    what: "the address of n8n has no scheme",
+    change: { N8N_WEBHOOK_BASE_URL: "localhost:5678/webhook" },
+  },
+  {
+    what: "the address of n8n has a scheme that is not http or https",
+    change: { N8N_WEBHOOK_BASE_URL: "ftp://localhost/webhook" },
+  },
+  {
+    what: "the address of n8n is only a scheme",
+    change: { N8N_WEBHOOK_BASE_URL: "https://" },
+  },
   { what: "the address of the app is missing", change: { APP_URL: undefined } },
+  { what: "the address of the app has no scheme", change: { APP_URL: "localhost:3000" } },
   {
     what: "the secret for requests to n8n is missing",
     change: { LENDLOOP_TO_N8N_SECRET: undefined },
@@ -336,6 +356,53 @@ test("the address of n8n may end in a slash", async () => {
       Date.now(),
     ),
   ).toEqual({ ok: true });
+});
+
+// A setting that is pasted into the dashboard can bring a space or a newline with it, and an address
+// can end in more than one slash. All of those are taken off, for both addresses, so the request goes
+// where it was meant to and the link in the email is the one that was meant.
+const AS_WRITTEN = [
+  { what: "two slashes at the end", pad: (url: string) => `${url}//` },
+  { what: "a space and a newline after it", pad: (url: string) => `${url} \n` },
+  { what: "a slash, then a newline", pad: (url: string) => `${url}/\n` },
+  { what: "spaces and a newline round it", pad: (url: string) => `\n  ${url}/  ` },
+];
+
+test.each(AS_WRITTEN)("the address of n8n with $what is the same address", async ({ pad }) => {
+  configure({ N8N_WEBHOOK_BASE_URL: pad("http://localhost:5678/webhook") });
+  const { t, bob, toolId } = await board();
+  await ask(bob, toolId);
+
+  await settle(t);
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  const [url, init] = fetchMock.mock.calls[0];
+  expect(url).toBe("http://localhost:5678/webhook/lendloop-loan-event");
+  const headers = init.headers as Record<string, string>;
+  expect(
+    await verify(
+      TO_N8N_SECRET,
+      {
+        method: "POST",
+        path: "/webhook/lendloop-loan-event",
+        body: String(init.body),
+        timestamp: headers[TIMESTAMP_HEADER],
+        signature: headers[SIGNATURE_HEADER],
+      },
+      Date.now(),
+    ),
+  ).toEqual({ ok: true });
+  expect(await theRow(t)).toMatchObject({ status: "delivered" });
+});
+
+test.each(AS_WRITTEN)("the address of the app with $what makes the same link", async ({ pad }) => {
+  configure({ APP_URL: pad("http://localhost:3000") });
+  const { t, bob, toolId } = await board();
+  const loanId = await ask(bob, toolId);
+
+  await settle(t);
+
+  expect(sentBody(0).link).toBe(`http://localhost:3000/loans/${loanId}`);
 });
 
 // Claiming is the start of an attempt: it takes the email off the day's allowance and stamps the
@@ -539,6 +606,105 @@ test.each([
   await runNext(t);
 
   expect(await theRow(t)).toMatchObject({ lastError: error, attempts: 1 });
+});
+
+// The row keeps one of four short phrases for a request that failed, so the log says which kind it
+// was and what the error was called: that is what tells a refused connection from a timeout, or an
+// address that is not an address. It holds nothing of what was sent, the address it went to, or what
+// the error said, all of which can have names and addresses in them.
+test.each([
+  {
+    what: "an answer of 503",
+    fails: undefined,
+    logged: "n8n request failed: HTTP 503",
+  },
+  {
+    what: "a timeout",
+    fails: () =>
+      new DOMException("Timed out talking to ada@lendloop.test", "TimeoutError"),
+    logged: "n8n request failed: timeout (TimeoutError)",
+  },
+  {
+    what: "a refused connection",
+    fails: () =>
+      Object.assign(new TypeError("fetch failed for ada@lendloop.test"), {
+        cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5678"), {
+          code: "ECONNREFUSED",
+        }),
+      }),
+    logged: "n8n request failed: network error (TypeError)",
+  },
+  {
+    what: "something that is not an error",
+    fails: () => "boom ada@lendloop.test",
+    logged: "n8n request failed: network error",
+  },
+  {
+    // A name is only kept when it is a plain name, so a text that was put there cannot get out.
+    what: "an error whose name is a text",
+    fails: () =>
+      Object.assign(new Error("boom"), { name: "Cordless drill for ada@lendloop.test" }),
+    logged: "n8n request failed: network error",
+  },
+])("a request that fails with $what is logged as `$logged`, and as nothing more", async ({ fails, logged }) => {
+  if (fails === undefined) {
+    fetchMock.mockImplementation(answer(503, "Maintenance, mail ada@lendloop.test"));
+  } else {
+    fetchMock.mockImplementation(() => Promise.reject(fails()));
+  }
+  const { t, bob, toolId } = await board();
+  await ask(bob, toolId);
+  const row = await theRow(t);
+
+  await runNext(t);
+
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(warn).toHaveBeenCalledWith(logged);
+  const everything = JSON.stringify(warn.mock.calls);
+  for (const hidden of [
+    "ada@lendloop.test",
+    "Cordless drill",
+    row.eventId,
+    "localhost",
+    "5678",
+    "lendloop-loan-event",
+    "ECONNREFUSED",
+    "127.0.0.1",
+    "Maintenance",
+    TO_N8N_SECRET,
+    FROM_N8N_SECRET,
+  ]) {
+    expect(everything).not.toContain(hidden);
+  }
+});
+
+test("a request that works is not logged", async () => {
+  const { t, bob, toolId } = await board();
+  await ask(bob, toolId);
+
+  await settle(t);
+
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test("an address that is not an address is a network error, logged by the name of the error, and nothing is sent", async () => {
+  const payload = {
+    eventId: "e1",
+    idempotencyKey: "e1",
+    template: "loan_requested",
+    toolName: "Cordless drill",
+    recipient: { firstName: "Ada", email: "ada@lendloop.test" },
+    link: "http://localhost:3000/me/listings",
+  } as const;
+
+  expect(await postToN8n("not an address", payload, TO_N8N_SECRET)).toEqual({
+    ok: false,
+    error: "network error",
+  });
+
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(warn).toHaveBeenCalledExactlyOnceWith("n8n request failed: network error (TypeError)");
 });
 
 // A secret that is not 64 lowercase hex digits is no key at all: it is never used to sign, and

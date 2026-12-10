@@ -17,6 +17,7 @@ import {
   countEmail,
   emailsSentOn,
   notificationsPaused,
+  settingUrl,
   type NotificationPayload,
 } from "./lib/notify";
 import { isSecretConfigured, signedHeaders } from "./lib/signing";
@@ -31,10 +32,10 @@ import { isSecretConfigured, signedHeaders } from "./lib/signing";
 // The path of n8n's webhook for loan events, under the address in N8N_WEBHOOK_BASE_URL.
 const LOAN_EVENT_PATH = "lendloop-loan-event";
 
-// The address of one of n8n's webhooks: the address in N8N_WEBHOOK_BASE_URL and the path, with one
-// slash between them whether or not the address ends in one.
+// The address of one of n8n's webhooks: the address in N8N_WEBHOOK_BASE_URL, as `settingUrl` gives it
+// (with no slash at the end), and the path, with one slash between them.
 export function webhookUrl(baseUrl: string, path: string): string {
-  return `${baseUrl.replace(/\/$/, "")}/${path}`;
+  return `${baseUrl}/${path}`;
 }
 
 // The sweep takes a row once the time of its next try, or of its queueing when it has had no try,
@@ -71,8 +72,8 @@ export const claim = internalMutation({
     const row = await ctx.db.get(outboxId);
     if (row === null || row.status !== "pending") return null;
 
-    const baseUrl = process.env.N8N_WEBHOOK_BASE_URL;
-    const appUrl = process.env.APP_URL;
+    const baseUrl = settingUrl(process.env.N8N_WEBHOOK_BASE_URL);
+    const appUrl = settingUrl(process.env.APP_URL);
     // Nothing is held, skipped or counted: a row that waits for the automation is still waiting.
     if (!automationConfigured() || baseUrl === undefined || appUrl === undefined) {
       return null;
@@ -127,11 +128,17 @@ function requestSignal(): AbortSignal {
   return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 }
 
-function describeFailure(error: unknown): string {
+// What an error is called (TypeError, TimeoutError), when it has a name that is a plain one.
+function errorName(error: unknown): string | undefined {
   const name =
     typeof error === "object" && error !== null && "name" in error
       ? error.name
       : undefined;
+  return typeof name === "string" && /^\w{1,40}$/.test(name) ? name : undefined;
+}
+
+function describeFailure(error: unknown): string {
+  const name = errorName(error);
   // Running out of time is what the signal ends a request with. Convex's runtime calls that an
   // AbortError, where the standard says TimeoutError, so both count.
   return name === "TimeoutError" || name === "AbortError"
@@ -139,11 +146,19 @@ function describeFailure(error: unknown): string {
     : "network error";
 }
 
+// What a request that failed leaves in the log, since the row keeps only one of the four short
+// phrases: a fixed start, that phrase, and the name of the error when it was one that was thrown. That
+// is what tells a refused connection from a timeout. It never holds the payload, the address it went
+// to, or what the error said, since all of those can have names and addresses in them.
+function logFailure(phrase: string, name?: string): void {
+  console.warn(`n8n request failed: ${phrase}${name === undefined ? "" : ` (${name})`}`);
+}
+
 // Sends one payload to n8n, signed with the secret for requests in that direction, and says how it
 // went: a 2xx answer is a success, any other is `HTTP <status>`, and a request that fails is
-// `timeout` or `network error`. It does not throw. The answer's body is never read. The payload is
-// a notification, or the request to run the reminders now (see automation.ts): everything this app
-// sends to n8n leaves this way.
+// `timeout` or `network error`. It does not throw. The answer's body is never read. A failure is
+// also written to the log (`logFailure`). The payload is a notification, or the request to run the
+// reminders now (see automation.ts): everything this app sends to n8n leaves this way.
 export async function postToN8n(
   url: string,
   payload: object,
@@ -169,11 +184,14 @@ export async function postToN8n(
       redirect: "manual",
       signal: requestSignal(),
     });
-    return response.ok
-      ? { ok: true }
-      : { ok: false, error: `HTTP ${response.status}` };
+    if (response.ok) return { ok: true };
+    const phrase = `HTTP ${response.status}`;
+    logFailure(phrase);
+    return { ok: false, error: phrase };
   } catch (error) {
-    return { ok: false, error: describeFailure(error) };
+    const phrase = describeFailure(error);
+    logFailure(phrase, errorName(error));
+    return { ok: false, error: phrase };
   }
 }
 
@@ -251,8 +269,9 @@ export const sweep = internalMutation({
       .query("outbox")
       .withIndex("by_status", (q) => q.eq("status", "pending"));
     let queued = 0;
-    // Oldest first, and the loop ends as soon as the batch is full, so a long line of rows that
-    // are not overdue yet is not read to the end.
+    // Oldest first. A row that is not overdue yet is passed over, but it is still read, so the loop
+    // goes on reading until it has found 50 rows that are overdue or has no more rows. It ends as
+    // soon as the batch is full.
     for await (const row of waiting) {
       if ((row.nextAttemptAt ?? row._creationTime) >= overdueBefore) continue;
       await queueDelivery(ctx, row._id);
@@ -263,7 +282,9 @@ export const sweep = internalMutation({
 });
 
 // Puts every held row back to pending and queues it. Shared by `release` and by the operator's
-// resume, which flips the switch first.
+// resume, which flips the switch first. It reads every held row and schedules one delivery for each,
+// all in this one mutation, and Convex lets a mutation schedule 1,000 functions. With more than that
+// many rows on hold, resuming throws and releases none of them.
 export async function releasePaused(ctx: MutationCtx): Promise<void> {
   const held = await ctx.db
     .query("outbox")

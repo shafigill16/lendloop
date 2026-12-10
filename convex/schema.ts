@@ -76,6 +76,10 @@ export default defineSchema({
     nextAttemptAt: v.optional(v.number()),
     lastAttemptAt: v.optional(v.number()),
     deliveredAt: v.optional(v.number()),
+    // When n8n first reported how the email went, sent or failed. An email that was handed to n8n
+    // and has none a while later is one n8n may have lost (see `health`). Rows from before it existed
+    // have none, and it goes when an admin sends the email again.
+    reportedAt: v.optional(v.number()),
     // Why the row was left unsent on purpose.
     skipReason: v.optional(
       v.union(

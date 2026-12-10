@@ -120,7 +120,10 @@ export async function verify(
     return { ok: false, reason: "malformed" };
   }
 
-  if (Math.abs(nowMs - timestamp * 1000) > MAX_SKEW_SECONDS * 1000) {
+  // Written as "not inside the window", not "outside it": with a clock reading that is not a number
+  // the gap is NaN, and NaN is neither bigger nor smaller than anything. The other way round it
+  // would count as fresh and turn the window off.
+  if (!(Math.abs(nowMs - timestamp * 1000) <= MAX_SKEW_SECONDS * 1000)) {
     return { ok: false, reason: "stale" };
   }
 

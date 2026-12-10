@@ -23,6 +23,7 @@ import type * as lib_functions from "../lib/functions.js";
 import type * as lib_limits from "../lib/limits.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_signing from "../lib/signing.js";
+import type * as lib_text from "../lib/text.js";
 import type * as lib_timeline from "../lib/timeline.js";
 import type * as lib_validators from "../lib/validators.js";
 import type * as loans from "../loans.js";
@@ -53,6 +54,7 @@ declare const fullApi: ApiFromModules<{
   "lib/limits": typeof lib_limits;
   "lib/notify": typeof lib_notify;
   "lib/signing": typeof lib_signing;
+  "lib/text": typeof lib_text;
   "lib/timeline": typeof lib_timeline;
   "lib/validators": typeof lib_validators;
   loans: typeof loans;

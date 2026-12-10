@@ -1,5 +1,6 @@
 import type { WithoutSystemFields } from "convex/server";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { DueReminders, Outcome } from "./automation";
 import { EMAIL_DAILY_CAP, emailsSentOn } from "./lib/notify";
@@ -24,6 +25,9 @@ const YESTERDAY = "2026-12-09";
 // these tests that way too.
 const SECRET = "cd".repeat(32);
 const OTHER_SECRET = "ef".repeat(32);
+// The secret for requests the other way, to n8n. A deployment has both, so both are set here, and
+// these routes have to answer to the first alone.
+const TO_N8N_SECRET = "ab".repeat(32);
 const APP_URL = "http://localhost:3000";
 
 const spyOnWarn = () => vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -35,6 +39,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date(NOW));
   vi.stubEnv("N8N_TO_LENDLOOP_SECRET", SECRET);
+  vi.stubEnv("LENDLOOP_TO_N8N_SECRET", TO_N8N_SECRET);
   vi.stubEnv("APP_URL", APP_URL);
   warn = spyOnWarn();
 });
@@ -64,6 +69,11 @@ type Send = {
   signed?: { path?: string; body?: string };
   // The two signature headers as they are sent, in place of the ones made from the above.
   headers?: Record<string, string>;
+  // Sends the body as a stream, in pieces of this many bytes, which is how a body with no length
+  // arrives. Without it the body goes in whole.
+  pieceBytes?: number;
+  // A Content-Length header to send, whatever the length of the body is.
+  declaredLength?: number;
 };
 
 function parse(text: string): unknown {
@@ -72,6 +82,28 @@ function parse(text: string): unknown {
   } catch {
     return text;
   }
+}
+
+// A body that arrives in pieces of `pieceBytes`, and that says how much of it was asked for and
+// whether the reader gave up on it. A piece is only made when the reader asks for one (a high water
+// mark of 0), so `asked` is what the request's reader really took.
+function streamOf(bytes: Uint8Array, pieceBytes: number) {
+  const state = { asked: 0, cancelled: false };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (state.asked >= bytes.length) return controller.close();
+        const piece = bytes.slice(state.asked, state.asked + pieceBytes);
+        state.asked += piece.length;
+        controller.enqueue(piece);
+      },
+      cancel() {
+        state.cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { body, state };
 }
 
 async function call(t: Tester, route: Route, send: Send = {}) {
@@ -89,17 +121,31 @@ async function call(t: Tester, route: Route, send: Send = {}) {
           },
           Date.now() - ageMs,
         ));
+  const streamed =
+    send.pieceBytes === undefined
+      ? undefined
+      : streamOf(new TextEncoder().encode(body), send.pieceBytes);
   const response = await t.fetch(route.path, {
     method: route.method,
-    headers: signature,
-    body: route.method === "GET" ? undefined : body,
-  });
+    headers: {
+      ...signature,
+      ...(send.declaredLength === undefined
+        ? {}
+        : { "content-length": String(send.declaredLength) }),
+    },
+    body: route.method === "GET" ? undefined : (streamed?.body ?? body),
+    // A body that is a stream has to say so.
+    ...(streamed === undefined ? {} : { duplex: "half" }),
+  } as RequestInit);
   const text = await response.text();
   return {
     status: response.status,
     type: response.headers.get("content-type") ?? "",
+    cache: response.headers.get("cache-control"),
     text,
     body: parse(text),
+    // How much of a streamed body was read, and whether the reader gave up on it.
+    stream: streamed?.state,
   };
 }
 
@@ -268,6 +314,14 @@ const REFUSALS: Array<{ what: string; reason: string; send: Send }> = [
     reason: "mismatch",
     send: { secret: OTHER_SECRET },
   },
+  {
+    // The secret this app signs its own requests to n8n with, which is set on the deployment too.
+    // Anyone who has seen one of those requests has seen what it is signed with, so it must not
+    // open these routes.
+    what: "signed with the secret for requests to n8n",
+    reason: "mismatch",
+    send: { secret: TO_N8N_SECRET },
+  },
   { what: "six minutes old", reason: "stale", send: { ageMs: 6 * 60_000 } },
   {
     what: "six minutes ahead of the clock",
@@ -299,7 +353,7 @@ test.each(
     expect(warn).toHaveBeenCalledTimes(1);
     const logged = JSON.stringify(warn.mock.calls);
     expect(logged).toContain(reason);
-    for (const kept of [SECRET, "v1=", loanId, "email service"]) {
+    for (const kept of [SECRET, TO_N8N_SECRET, "v1=", loanId, "email service"]) {
       expect(logged).not.toContain(kept);
     }
     expect(await written(t)).toEqual(NOTHING);
@@ -374,6 +428,55 @@ test("each route answers only to its own method", async () => {
   }
 });
 
+// The list of overdue loans carries the addresses of borrowers, and every answer comes out of the same
+// place, so none of them may be kept by a cache on the way.
+test.each<{
+  what: string;
+  status: number;
+  send: (t: Tester) => ReturnType<typeof call>;
+}>([
+  {
+    what: "the list of overdue loans",
+    status: 200,
+    send: (t) => call(t, OVERDUE),
+  },
+  {
+    what: "a request that is not signed",
+    status: 401,
+    send: (t) => call(t, OVERDUE, { secret: null }),
+  },
+  {
+    what: "a body that is too big",
+    status: 413,
+    send: (t) => call(t, RESULTS, { body: "x".repeat(16 * 1024 + 1) }),
+  },
+  {
+    what: "a result that is not understood",
+    status: 400,
+    send: (t) => call(t, RESULTS, { body: "not json" }),
+  },
+  {
+    what: "a result about something that is not there",
+    status: 404,
+    send: (t) => call(t, RESULTS, { body: notificationResult("evt-nope", "sent") }),
+  },
+  {
+    what: "a list asked for with no address of the app set",
+    status: 503,
+    send: (t) => {
+      vi.stubEnv("APP_URL", undefined);
+      return call(t, OVERDUE);
+    },
+  },
+])("the answer to $what, $status, says that it is not to be cached", async ({ status, send }) => {
+  const { t } = await board();
+
+  const answer = await send(t);
+
+  expect(answer.status).toBe(status);
+  expect(answer.cache).toBe("no-store");
+});
+
 // ---- the size of a request --------------------------------------------------------------
 
 const MAX_BODY = 16 * 1024;
@@ -417,6 +520,107 @@ test("counts the size of a body in bytes, not characters", async () => {
   const over = await call(t, RESULTS, { body: "é".repeat(MAX_BODY / 2 + 1) });
   expect(over.status).toBe(413);
   expect(await written(t)).toEqual(NOTHING);
+});
+
+// The limit is met before the signature is checked, so anyone who can reach the address meets it, and
+// it has to hold before the body is read, not after: what matters is how much a caller can make the
+// app take in. These requests are unsigned on purpose.
+test("a request that says it is over 16 KB gets 413 at once, and none of its body is read", async () => {
+  const { t } = await board();
+
+  const answer = await call(t, RESULTS, {
+    body: "x".repeat(100),
+    secret: null,
+    pieceBytes: 50,
+    declaredLength: 20_000,
+  });
+
+  expect(answer.status).toBe(413);
+  expect(answer.text).toBe('{"error":"payload too large"}');
+  expect(answer.type).toContain("application/json");
+  expect(answer.stream).toEqual({ asked: 0, cancelled: false });
+  expect(warn).not.toHaveBeenCalled();
+  expect(await written(t)).toEqual(NOTHING);
+});
+
+test("a streamed body with no length is read only up to the limit, then dropped with a 413", async () => {
+  const { t } = await board();
+
+  const answer = await call(t, RESULTS, {
+    body: "x".repeat(20_000),
+    secret: null,
+    pieceBytes: 1000,
+  });
+
+  expect(answer.status).toBe(413);
+  expect(answer.text).toBe('{"error":"payload too large"}');
+  // The reader took pieces up to the first one that passed the limit, gave up there, and left the
+  // rest of the 20,000 bytes unread.
+  expect(answer.stream?.cancelled).toBe(true);
+  expect(answer.stream!.asked).toBeGreaterThan(MAX_BODY);
+  expect(answer.stream!.asked).toBeLessThanOrEqual(MAX_BODY + 1000);
+  expect(warn).not.toHaveBeenCalled();
+  expect(await written(t)).toEqual(NOTHING);
+});
+
+// Exactly 16 KB is a size that is let through. What is refused then is the missing signature, and one
+// byte more is refused for its size.
+test.each([
+  { how: "whole", pieceBytes: undefined },
+  { how: "in pieces of 1,000 bytes", pieceBytes: 1000 },
+])("a body of exactly 16 KB that arrives $how reaches the signature check", async ({ pieceBytes }) => {
+  const { t } = await board();
+
+  const answer = await call(t, RESULTS, {
+    body: "x".repeat(MAX_BODY),
+    secret: null,
+    pieceBytes,
+  });
+
+  expect(answer.status).toBe(401);
+  expect(answer.text).toBe(UNAUTHORIZED);
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(warn.mock.calls)).toContain("missing");
+  expect(answer.stream?.cancelled ?? false).toBe(false);
+});
+
+test("a body of 16 KB and one byte that arrives in pieces gets 413", async () => {
+  const { t } = await board();
+
+  const answer = await call(t, RESULTS, {
+    body: "x".repeat(MAX_BODY + 1),
+    secret: null,
+    pieceBytes: 1000,
+  });
+
+  expect(answer.status).toBe(413);
+  expect(answer.stream?.cancelled).toBe(true);
+});
+
+test("a body in pieces is counted in bytes, whatever the characters, and a character split between two pieces is whole again", async () => {
+  const { t } = await board();
+  // "é" is two bytes. Pieces of 1,001 bytes cut some of them in two.
+  const exact = await call(t, RESULTS, {
+    body: "é".repeat(MAX_BODY / 2),
+    pieceBytes: 1001,
+  });
+  expect(exact.status).toBe(400);
+  const over = await call(t, RESULTS, {
+    body: "é".repeat(MAX_BODY / 2 + 1),
+    pieceBytes: 1001,
+  });
+  expect(over.status).toBe(413);
+
+  // Signed over the text as it was written, so one that comes out any different would be refused.
+  // A piece of a single byte cuts every accented letter in two.
+  const report = failureReport({ workflow: "Café", message: "Crème brûlée" });
+  const signed = await call(t, FAILURES, { body: report, pieceBytes: 1 });
+  expect(signed.status).toBe(200);
+  expect(signed.body).toEqual({ recorded: true });
+  expect(await failures(t)).toEqual([
+    expect.objectContaining({ workflow: "Café", message: "Crème brûlée" }),
+  ]);
+  expect(warn).not.toHaveBeenCalled();
 });
 
 // ---- the list of loans that are overdue -------------------------------------------------
@@ -604,6 +808,8 @@ test("while notifications are paused the list is empty and nothing is held back"
 test.each([
   { what: "is not set", value: undefined },
   { what: "is blank", value: "  " },
+  // Without http:// or https:// in front of it, it is not an address a link can be made from.
+  { what: "has no scheme", value: "localhost:3000" },
 ])(
   "answers 503 when the address of the app $what, once the signature has been checked",
   async ({ value }) => {
@@ -627,7 +833,9 @@ test.each([
   { appUrl: "http://localhost:3000", base: "http://localhost:3000" },
   { appUrl: "http://localhost:3000/", base: "http://localhost:3000" },
   { appUrl: " http://localhost:3000/ ", base: "http://localhost:3000" },
-  // Every slash at the end goes, as it does in the links of the notifications.
+  // A newline from pasting it goes too, with every slash at the end, as in the links of the
+  // notifications.
+  { appUrl: "http://localhost:3000/\n", base: "http://localhost:3000" },
   { appUrl: "http://localhost:3000//", base: "http://localhost:3000" },
   { appUrl: "https://lendloop.test/app/", base: "https://lendloop.test/app" },
 ])(
@@ -774,6 +982,36 @@ test("records how a notification went, with the loan and the person from its out
   expect(await events(t)).toHaveLength(1);
   expect(await emailsOn(t, TODAY)).toBe(0);
 });
+
+// The word back is what the health looks for to tell an email n8n has dealt with from one it took and
+// lost. Sent or failed, the first report marks the email's row, and a later one does not move it.
+test.each(["sent", "failed"] as const)(
+  "a notification result of %s marks the outbox row as reported, once",
+  async (outcome) => {
+    const { t, ada, bob, toolId } = await board();
+    const loanId = await addLoan(t, { toolId, ownerId: ada, borrowerId: bob });
+    const outboxId = await addOutboxRow(t, {
+      eventId: "evt-1",
+      type: "approved",
+      loanId,
+      toolId,
+      recipientId: bob,
+    });
+    // Nothing at all comes back from the test runner as null.
+    const reportedAt = () =>
+      t.run(async (ctx) => (await ctx.db.get(outboxId))!.reportedAt ?? null);
+    expect(await reportedAt()).toBeNull();
+
+    await call(t, RESULTS, { body: notificationResult("evt-1", outcome) });
+    const first = await reportedAt();
+    // The time of the report, to within the few milliseconds the test runner's own clock moves on.
+    expect(Math.abs(first! - Date.parse(NOW))).toBeLessThanOrEqual(5);
+
+    vi.setSystemTime(new Date("2026-12-10T12:30:00Z"));
+    await call(t, RESULTS, { body: notificationResult("evt-1", outcome) });
+    expect(await reportedAt()).toBe(first);
+  },
+);
 
 test("the result for a takedown notice has no loan, because its outbox row has none", async () => {
   const { t, ada, toolId } = await board();
@@ -929,6 +1167,60 @@ test("stores an error trimmed and cut to 500 characters, and none when it is bla
   const [long, blank] = await events(t);
   expect(long.error).toBe("x".repeat(500));
   expect(blank).not.toHaveProperty("error");
+});
+
+// What n8n says went wrong can quote an address, so it is hidden at this end as well, where text
+// from outside comes in, whatever n8n's own workflows did to it.
+test.each(["notification", "reminder"] as const)(
+  "hides an address in the error of a failed %s, and keeps the rest of it",
+  async (kind) => {
+    const { t, ada, bob, toolId } = await board();
+    const loanId = await addLoan(t, { toolId, ownerId: ada, borrowerId: bob });
+    await addOutboxRow(t, {
+      eventId: "evt-1",
+      type: "approved",
+      loanId,
+      toolId,
+      recipientId: bob,
+    });
+    const error = "Resend 422 for ada@lendloop.test";
+
+    const answer = await call(t, RESULTS, {
+      body:
+        kind === "notification"
+          ? notificationResult("evt-1", "failed", { error })
+          : reminderResult(loanId, "failed", { error }),
+    });
+
+    expect(answer.body).toEqual({ recorded: true });
+    const [row] = await events(t);
+    expect(row.error).toBe("Resend 422 for [email]");
+    expect(JSON.stringify(row)).not.toContain("ada@lendloop.test");
+  },
+);
+
+// Convex refuses a string with half of a character in it, as the argument of a function, and that
+// would be a 500 that n8n retries three times and then loses. The cut at 500 characters can leave
+// half of an emoji, so the text is made whole before it is passed on.
+test("an error whose cut leaves half an emoji is stored with a replacement character, not refused", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loanId = await addLoan(t, { toolId, ownerId: ada, borrowerId: bob });
+  await addOutboxRow(t, {
+    eventId: "evt-1",
+    type: "approved",
+    loanId,
+    toolId,
+    recipientId: bob,
+  });
+
+  const answer = await call(t, RESULTS, {
+    body: notificationResult("evt-1", "failed", { error: `${"x".repeat(499)}😀` }),
+  });
+
+  expect(answer.status).toBe(200);
+  expect(answer.body).toEqual({ recorded: true });
+  const [row] = await events(t);
+  expect(row.error).toBe(`${"x".repeat(499)}�`);
 });
 
 // Ids that point at nothing, for results about an event or a loan that is not there.
@@ -1115,6 +1407,77 @@ test("cuts and trims the text of a report, and leaves out a node it is not told"
   expect(first.message).toBe("y".repeat(500));
   expect(first).not.toHaveProperty("node");
   expect(second).not.toHaveProperty("node");
+});
+
+test("hides an address in the workflow, the node and the message of a report", async () => {
+  const { t } = await board();
+
+  const answer = await call(t, FAILURES, {
+    body: failureReport({
+      workflow: "Mail for ada@lendloop.test",
+      node: "Send to ada@lendloop.test",
+      message: "Resend 422 for ada@lendloop.test",
+    }),
+  });
+
+  expect(answer.body).toEqual({ recorded: true });
+  expect(await failures(t)).toEqual([
+    expect.objectContaining({
+      workflow: "Mail for [email]",
+      node: "Send to [email]",
+      message: "Resend 422 for [email]",
+    }),
+  ]);
+});
+
+test("a report whose cut leaves half an emoji is stored with a replacement character, not refused", async () => {
+  const { t } = await board();
+  const cutInTwo = `${"x".repeat(499)}😀`;
+
+  const answer = await call(t, FAILURES, {
+    body: failureReport({ workflow: cutInTwo, node: cutInTwo, message: cutInTwo }),
+  });
+
+  expect(answer.status).toBe(200);
+  expect(answer.body).toEqual({ recorded: true });
+  const whole = `${"x".repeat(499)}�`;
+  expect(await failures(t)).toEqual([
+    expect.objectContaining({ workflow: whole, node: whole, message: whole }),
+  ]);
+});
+
+// The two functions that record what n8n says are called by more than the endpoint (the operator can
+// run them), so they do the cleaning themselves too.
+test("the recorders hide an address and cut the text themselves, whoever calls them", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loanId = await addLoan(t, { toolId, ownerId: ada, borrowerId: bob });
+  await addOutboxRow(t, {
+    eventId: "evt-1",
+    type: "approved",
+    loanId,
+    toolId,
+    recipientId: bob,
+  });
+
+  await t.mutation(internal.automation.recordFailure, {
+    executionId: "9",
+    workflow: "  Mail for ada@lendloop.test ",
+    node: "ada@lendloop.test",
+    message: `Resend 422 for ada@lendloop.test${" z".repeat(400)}`,
+  });
+  await t.mutation(internal.automation.recordResult, {
+    kind: "notification",
+    eventId: "evt-1",
+    outcome: "failed",
+    error: " Resend 422 for ada@lendloop.test ",
+  });
+
+  const [failure] = await failures(t);
+  expect(failure.workflow).toBe("Mail for [email]");
+  expect(failure.node).toBe("[email]");
+  expect(failure.message).toHaveLength(500);
+  expect(failure.message.startsWith("Resend 422 for [email] z z")).toBe(true);
+  expect((await events(t))[0].error).toBe("Resend 422 for [email]");
 });
 
 test.each([

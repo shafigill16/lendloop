@@ -176,19 +176,26 @@ export async function notificationsPaused(ctx: QueryCtx): Promise<boolean> {
   return settings?.notificationsPaused ?? false;
 }
 
-const isSet = (value: string | undefined): value is string =>
-  value !== undefined && value.trim() !== "";
+// An address from the deployment's settings (the address of n8n's webhooks, or of this app) as it is
+// used: with the spaces or newline that pasting it can bring taken off, and no slash at the end, so
+// that one slash goes between it and a path. Nothing at all when the setting is not set, or is not an
+// address that starts with http:// or https://. Every place that reads either one reads it through
+// this, so they all take the same value.
+export function settingUrl(value: string | undefined): string | undefined {
+  const url = value?.trim().replace(/\/+$/, "");
+  return url !== undefined && /^https?:\/\//.test(url) ? url : undefined;
+}
 
 // Whether the link to n8n is set up: the address of its webhooks and the address of this app are
-// there, and so are both signing secrets, each exactly 64 lowercase hex digits. The signing code
-// will sign with any text it is given, so every place that sends asks this first. With any one of
-// the four missing, nothing is queued for sending and nothing is sent, and what is waiting stays
-// waiting. It is read from the deployment's settings each time, so setting or clearing one takes
-// effect at once.
+// there (`settingUrl`), and so are both signing secrets, each exactly 64 lowercase hex digits. The
+// signing code will sign with any text it is given, so every place that sends asks this first. With
+// any one of the four missing, nothing is queued for sending and nothing is sent, and what is
+// waiting stays waiting. It is read from the deployment's settings each time, so setting or clearing
+// one takes effect at once.
 export function automationConfigured(): boolean {
   return (
-    isSet(process.env.N8N_WEBHOOK_BASE_URL) &&
-    isSet(process.env.APP_URL) &&
+    settingUrl(process.env.N8N_WEBHOOK_BASE_URL) !== undefined &&
+    settingUrl(process.env.APP_URL) !== undefined &&
     isSecretConfigured(process.env.LENDLOOP_TO_N8N_SECRET) &&
     isSecretConfigured(process.env.N8N_TO_LENDLOOP_SECRET)
   );

@@ -1101,6 +1101,7 @@ describe("the automation tab", () => {
     emailsToday: 12,
     emailCap: 80,
     counts: { pending: 1, delivered: 40, failed: 0, paused: 0, skipped: 3 },
+    awaitingReport: 0,
     failed: [],
     errors: [],
     lastReminderAt: NOW - 3 * HOUR,

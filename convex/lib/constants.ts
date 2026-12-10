@@ -61,6 +61,11 @@ export const LOAN_EVENT_TYPES = [
 ] as const;
 export type LoanEventType = (typeof LOAN_EVENT_TYPES)[number];
 
+// How long an email that was handed to n8n may go without a report back before an admin is told of it:
+// 15 minutes, in milliseconds. n8n answers a request at once and reports how the email went within
+// seconds, so a quarter of an hour with no word means it was most likely lost.
+export const AWAITING_REPORT_MS = 15 * 60_000;
+
 export const LIMITS = {
   toolNameMin: 2,
   toolNameMax: 60,
