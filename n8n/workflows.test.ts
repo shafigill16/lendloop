@@ -1013,60 +1013,57 @@ describe.each([
   });
 });
 
-describe("Build result request", () => {
-  const build = (result: Json) => run(NOTIFY, "Build result request", result, { now: NOW });
+// Each of the two workflows that send emails has its own copy of Build result request, because n8n has no
+// code shared between nodes, and the copies are meant to stay the same. Each is tried here on its own, with the
+// email of its own workflow: a notification is told apart by its event, a reminder by its loan and the day it is
+// for. The scrub in this node is where text that came from Resend is made safe before it goes to the app, so it
+// is pinned for both.
+const RESULT_ROWS: Array<[string, string, Json, string]> = [
+  ["loan notification", NOTIFY, { kind: "notification", eventId: "evt1" }, '{"kind":"notification","eventId":"evt1","outcome":"sent"}'],
+  ["overdue reminders", REMIND, { kind: "reminder", loanId: "loan1", date: "2026-12-10" }, '{"kind":"reminder","loanId":"loan1","date":"2026-12-10","outcome":"sent"}'],
+];
 
-  test("is a flat JSON body of kind, event and outcome for a notification, and the canonical text for POST /automation/results", async () => {
-    const out = await build({ kind: "notification", eventId: "evt1", outcome: "sent" });
-    expect(out).toEqual({
-      body: '{"kind":"notification","eventId":"evt1","outcome":"sent"}',
+describe.each(RESULT_ROWS)("Build result request in the %s workflow", (_name, file, identity, sentBody) => {
+  const result = (outcome: string, more: Json = {}): Json => ({ ...identity, outcome, ...more });
+  const build = (item: Json) => run(file, "Build result request", item, { now: NOW });
+  // What the body starts with, in the order the app is sent it: the email's identity, then the outcome.
+  const plainKeys = [...Object.keys(identity), "outcome"];
+
+  test("is a flat JSON body of the email's identity and the outcome, and the canonical text for POST /automation/results", async () => {
+    expect(await build(result("sent"))).toEqual({
+      body: sentBody,
       timestamp: "1796860800",
-      canonical: '1796860800\nPOST\n/automation/results\n{"kind":"notification","eventId":"evt1","outcome":"sent"}',
+      canonical: `1796860800\nPOST\n/automation/results\n${sentBody}`,
     });
-  });
-
-  test("is kind, loan, day and outcome for a reminder", async () => {
-    const out = await build({ kind: "reminder", loanId: "loan1", date: "2026-12-10", outcome: "failed", error: "Resend 401" });
-    expect(JSON.parse(text(out.body))).toEqual({
-      kind: "reminder",
-      loanId: "loan1",
-      date: "2026-12-10",
-      outcome: "failed",
-      error: "Resend 401",
-    });
+    // A failed one has its reason after the outcome.
+    const failed = await build(result("failed", { error: "Resend 401" }));
+    expect(JSON.parse(text(failed.body))).toEqual({ ...identity, outcome: "failed", error: "Resend 401" });
   });
 
   test("has an error only when the email failed and there is something to say, and never a null", async () => {
-    const keys = async (result: Json) => Object.keys(JSON.parse(text((await build(result)).body)));
-    expect(await keys({ kind: "notification", eventId: "e", outcome: "sent" })).toEqual(["kind", "eventId", "outcome"]);
+    const keys = async (item: Json) => Object.keys(JSON.parse(text((await build(item)).body)));
+    expect(await keys(result("sent"))).toEqual(plainKeys);
     // A sent email carries no error, whatever was passed along with it.
-    expect(await keys({ kind: "notification", eventId: "e", outcome: "sent", error: "late failure" })).toEqual(["kind", "eventId", "outcome"]);
+    expect(await keys(result("sent", { error: "late failure" }))).toEqual(plainKeys);
     for (const error of [undefined, null, "", "   ", "\n"]) {
-      expect(await keys({ kind: "notification", eventId: "e", outcome: "failed", error })).toEqual(["kind", "eventId", "outcome"]);
+      expect(await keys(result("failed", { error }))).toEqual(plainKeys);
     }
-    expect(await keys({ kind: "notification", eventId: "e", outcome: "failed", error: "Resend 500" })).toEqual(["kind", "eventId", "outcome", "error"]);
-    for (const result of [
-      { kind: "notification", eventId: "e", outcome: "failed", error: "x" },
-      { kind: "reminder", loanId: "l", date: "2026-12-10", outcome: "sent" },
-    ]) {
-      expect(text((await build(result)).body)).not.toContain("null");
+    expect(await keys(result("failed", { error: "Resend 500" }))).toEqual([...plainKeys, "error"]);
+    for (const item of [result("failed", { error: "x" }), result("sent")]) {
+      expect(text((await build(item)).body)).not.toContain("null");
     }
   });
 
   test.each(scrubCases())("scrubs the error: %j -> %j", async (input, expected) => {
-    const out = await build({ kind: "notification", eventId: "e", outcome: "failed", error: input });
-    const sent = JSON.parse(text(out.body)) as Json;
+    const sent = JSON.parse(text((await build(result("failed", { error: input }))).body)) as Json;
     if (expected === "") expect(sent).not.toHaveProperty("error");
     else expect(sent.error).toBe(expected);
   });
 
   test("signed with the app's secret, the app accepts it, for POST /automation/results and for no other path or body", async () => {
-    for (const [file, composeResult] of [
-      [NOTIFY, { kind: "notification", eventId: "evt1", outcome: "failed", error: "Resend 401 missing_api_key" }],
-      [REMIND, { kind: "reminder", loanId: "loan1", date: "2026-12-10", outcome: "sent" }],
-    ] as Array<[string, Json]>) {
-      const workflow = loadWorkflow(file);
-      const built = await run(file, "Build result request", composeResult, { now: NOW });
+    const workflow = loadWorkflow(file);
+    for (const item of [result("sent"), result("failed", { error: "Resend 401 validation_error" })]) {
+      const built = await build(item);
       const signedItem = runCrypto(findNode(workflow, "Sign result request"), built, SECRETS);
       const request = describeRequest(findNode(workflow, "Report result"), { json: signedItem });
       expect(request.method).toBe("POST");
@@ -1080,6 +1077,56 @@ describe("Build result request", () => {
       expect(await appVerdict({ ...request, body: `${request.body} ` }, SECRET)).toEqual({ ok: false, reason: "mismatch" });
       expect(await appVerdict({ ...request, url: `${FAKE_SETTINGS.LENDLOOP_API_URL}/automation/failures` }, SECRET)).toEqual({ ok: false, reason: "mismatch" });
     }
+  });
+});
+
+// Code that is the same text in more than one node, because n8n has no code shared between nodes. Each copy is
+// tried where it is, but a copy that changes while the tests were written for the other would never be noticed,
+// so the copies are also held to be the same text.
+const codeOf = (file: string, node: string) => text(findNode(readWorkflow(file), node).parameters.jsCode);
+
+// The text of one top-level definition in a Code node: from the line that starts it to the line that ends the
+// statement (one that ends in a semicolon and is not followed by an indented line).
+function definition(code: string, name: string): string {
+  const lines = code.split("\n");
+  const first = lines.findIndex((line) => line.startsWith(`const ${name} = `));
+  if (first < 0) throw new Error(`no definition of ${name}`);
+  let last = first;
+  while (last < lines.length - 1 && !(lines[last].endsWith(";") && !/^\s/.test(lines[last + 1]))) last++;
+  return lines.slice(first, last + 1).join("\n");
+}
+
+describe("the Code nodes that are repeated", () => {
+  test("Check signature and Build result request are the same text in the notification and in the reminders workflow", () => {
+    for (const name of ["Check signature", "Build result request"]) {
+      expect(codeOf(REMIND, name), name).toBe(codeOf(NOTIFY, name));
+    }
+  });
+
+  test("Build signed string is the same text in both, but for the path of its own webhook", () => {
+    const loan = codeOf(NOTIFY, "Build signed string");
+    const remind = codeOf(REMIND, "Build signed string");
+    expect(loan).toContain(`const PATH = "${LOAN_EVENT_PATH}";`);
+    expect(remind).toContain(`const PATH = "${RUN_REMINDERS_PATH}";`);
+    // Each path is in its own once, and with the paths taken out the two are one text.
+    expect(loan.split(LOAN_EVENT_PATH)).toHaveLength(2);
+    expect(remind.split(RUN_REMINDERS_PATH)).toHaveLength(2);
+    expect(loan.replace(LOAN_EVENT_PATH, "<path>")).toBe(remind.replace(RUN_REMINDERS_PATH, "<path>"));
+  });
+
+  test("the scrub that masks addresses is the same text in Build result request and in Build failure report", () => {
+    const result = codeOf(NOTIFY, "Build result request");
+    const failure = codeOf(ERRORS, "Build failure report");
+    for (const name of ["EMAIL_LIKE", "scrub"]) expect(definition(failure, name), name).toBe(definition(result, name));
+  });
+
+  test("the helpers that put a value on one line and write a date are the same text in the two composers, and in the failure report", () => {
+    const email = codeOf(NOTIFY, "Compose email");
+    const reminder = codeOf(REMIND, "Compose reminder");
+    for (const name of ["MONTHS", "one", "filled", "isObject", "date"]) {
+      expect(definition(reminder, name), name).toBe(definition(email, name));
+    }
+    expect(definition(codeOf(ERRORS, "Build failure report"), "one")).toBe(definition(email, "one"));
   });
 });
 
