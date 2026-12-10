@@ -257,6 +257,9 @@ test("delivers a signed request", async () => {
   // Ten seconds, and no more, for n8n to answer.
   expect(timeout).toHaveBeenCalledWith(10_000);
   expect(init.signal).toBeInstanceOf(AbortSignal);
+  // A redirect is never followed: the body carries a name and an address, and it is not for
+  // anywhere but n8n. The redirect is then an answer like any other that is not a 2xx.
+  expect(init.redirect).toBe("manual");
 
   // What the email needs, written out in full.
   const row = await theRow(t);
@@ -459,11 +462,14 @@ test("a retry that works delivers the row, with every attempt counted", async ()
 });
 
 // A 2xx answer is a success, whichever one, and anything else is a failure, a redirect included.
+// 307 and 308 are the redirects that would send the body again to wherever they point.
 test.each([
   { status: 200, ok: true },
   { status: 202, ok: true },
   { status: 204, ok: true },
   { status: 301, ok: false },
+  { status: 307, ok: false },
+  { status: 308, ok: false },
   { status: 400, ok: false },
   { status: 401, ok: false },
   { status: 404, ok: false },
@@ -648,37 +654,75 @@ test("only the day's own emails count towards its allowance", async () => {
   expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(1);
 });
 
-test("every attempt takes one off the day's allowance, a failed one too", async () => {
+// The allowance is of emails, not of tries. An event is counted once, when its first try starts, and
+// its retries do not spend the day again, so n8n being down for an afternoon does not use up the
+// day's emails on a handful of events.
+test("an event takes one off the day's allowance however many tries it needs", async () => {
   const { t, bob, toolId } = await board();
-  fetchMock.mockImplementationOnce(answer(503));
+  fetchMock.mockImplementation(answer(503));
   await ask(bob, toolId);
 
   await runNext(t);
   expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(1);
-  await runNext(t);
-  expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(2);
+
+  // The other four tries, to the end.
+  await settle(t);
+
+  expect(fetchMock).toHaveBeenCalledTimes(5);
+  expect(await theRow(t)).toMatchObject({ status: "failed", attempts: 5 });
+  expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(1);
 });
 
-test("a retry that finds the day's allowance used up is skipped", async () => {
+test("a second event still goes while the first one's retries are running, with 79 counted", async () => {
+  const { t, ada, bob, toolId } = await board();
+  // 78 sent already, so the first event's first try makes 79.
+  await t.run((ctx) => ctx.db.insert("emailDays", { day: TODAY, count: 78 }));
+  // n8n turns away the request to Ada, the first event, and takes the approval to Bob, the second.
+  fetchMock.mockImplementation(async (_url, init) =>
+    JSON.parse(String(init.body)).template === "loan_requested"
+      ? new Response(null, { status: 503 })
+      : new Response(null, { status: 200 }),
+  );
+  const loanId = await ask(bob, toolId);
+  await runNext(t);
+  await runNext(t);
+  // Two tries of the one event: 79, not 80.
+  expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(79);
+
+  await ada.as.mutation(api.loans.approve, { loanId });
+  await settle(t);
+
+  const [first, second] = await outbox(t);
+  expect(first).toMatchObject({
+    type: "requested",
+    status: "failed",
+    attempts: 5,
+  });
+  expect(second).toMatchObject({
+    type: "approved",
+    status: "delivered",
+    attempts: 1,
+  });
+  expect(fetchMock).toHaveBeenCalledTimes(6);
+  expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(80);
+});
+
+test("a retry is not turned away by the day's limit, and is not counted again", async () => {
   const { t, bob, toolId } = await board();
-  fetchMock.mockImplementation(answer(503));
+  // 79 sent already, so the event's first try makes 80 and the day's allowance is used up.
+  await t.run((ctx) => ctx.db.insert("emailDays", { day: TODAY, count: 79 }));
+  fetchMock.mockImplementationOnce(answer(503));
   await ask(bob, toolId);
   await runNext(t);
   expect(await theRow(t)).toMatchObject({ status: "pending", attempts: 1 });
-  await t.run(async (ctx) => {
-    const day = await ctx.db.query("emailDays").unique();
-    if (day === null) throw new Error("the first attempt was counted");
-    await ctx.db.patch(day._id, { count: 80 });
-  });
+  expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(80);
 
   await runNext(t);
 
-  expect(fetchMock).toHaveBeenCalledTimes(1);
-  expect(await theRow(t)).toMatchObject({
-    status: "skipped",
-    skipReason: "daily_limit",
-    attempts: 1,
-  });
+  // The event had its place, so its retry goes out all the same.
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(await theRow(t)).toMatchObject({ status: "delivered", attempts: 2 });
+  expect(await t.run((ctx) => emailsSentOn(ctx, TODAY))).toBe(80);
 });
 
 // ---- the pause switch -------------------------------------------------------------------

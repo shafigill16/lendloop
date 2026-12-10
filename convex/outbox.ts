@@ -54,9 +54,11 @@ type Claimed = { payload: NotificationPayload; url: string };
 
 // Starts a try at sending a row. It returns what is to be sent, or null when nothing is to be sent
 // now: the row is not waiting any more, the automation is not set up, or the row has been held,
-// skipped or turned away by the day's limit, which leaves it that way. Otherwise the email is taken
-// off the day's allowance, whatever becomes of the request, since a request that timed out may still
-// have been sent. Only `recordAttempt` counts the try itself, once it has an answer.
+// skipped or turned away by the day's limit, which leaves it that way. The day's allowance is of
+// emails, not of tries: on an event's first try the email is checked against the limit and taken
+// off the allowance, whatever becomes of the request, since one that timed out may still have been
+// sent, and its retries do not spend the allowance again. Only `recordAttempt` counts the try
+// itself, once it has an answer.
 export const claim = internalMutation({
   args: { outboxId: v.id("outbox") },
   handler: async (ctx, { outboxId }): Promise<Claimed | null> => {
@@ -84,15 +86,20 @@ export const claim = internalMutation({
     }
 
     const now = Date.now();
-    const today = todayUtc(now);
-    if ((await emailsSentOn(ctx, today)) >= EMAIL_DAILY_CAP) {
-      await ctx.db.patch(row._id, {
-        status: "skipped",
-        skipReason: "daily_limit",
-      });
-      return null;
+    // A retry has its place in the day already, from its first try, so it is neither turned away by
+    // the limit nor counted again. An admin who sends a row again starts it from no attempts, and
+    // it is counted again then.
+    if (row.attempts === 0) {
+      const today = todayUtc(now);
+      if ((await emailsSentOn(ctx, today)) >= EMAIL_DAILY_CAP) {
+        await ctx.db.patch(row._id, {
+          status: "skipped",
+          skipReason: "daily_limit",
+        });
+        return null;
+      }
+      await countEmail(ctx, today);
     }
-    await countEmail(ctx, today);
     await ctx.db.patch(row._id, { lastAttemptAt: now });
 
     return {
@@ -149,6 +156,9 @@ export async function postToN8n(
       method: "POST",
       headers: { "Content-Type": "application/json", ...signature },
       body,
+      // A redirect is not followed: the body carries a name and an address, and is for n8n alone.
+      // The 3xx answer comes back as it is, and reads as a failure like any other that is not a 2xx.
+      redirect: "manual",
       signal: requestSignal(),
     });
     return response.ok
