@@ -8,6 +8,7 @@ import { ArrowLeftIcon } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import type { LoanView } from "@/convex/loans";
+import { AutomationTimeline } from "@/components/loans/AutomationTimeline";
 import { LoanActions } from "@/components/loans/LoanActions";
 import { LoanStatusBadge } from "@/components/loans/LoanStatusBadge";
 import { MemberGate } from "@/components/MemberGate";
@@ -121,19 +122,7 @@ function LoanDetails({ loan }: { loan: LoanView }) {
           </Card>
         </section>
 
-        {/* Empty for now. The notification automation will list here what it sent for this loan,
-            and when. */}
-        <section
-          aria-labelledby="automation-heading"
-          className="flex flex-col gap-2"
-        >
-          <h2 id="automation-heading" className="text-lg font-medium">
-            Automation activity
-          </h2>
-          <p className="text-sm text-muted-foreground">
-            Notifications will appear here.
-          </p>
-        </section>
+        <AutomationTimeline loanId={loan._id} />
       </div>
     </>
   );

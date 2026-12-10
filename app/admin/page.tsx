@@ -4,21 +4,22 @@ import { AdminListings } from "@/components/admin/AdminListings";
 import { AdminLoans } from "@/components/admin/AdminLoans";
 import { AdminUsers } from "@/components/admin/AdminUsers";
 import { AuditLogTable } from "@/components/admin/AuditLogTable";
+import { AutomationHealth } from "@/components/admin/AutomationHealth";
 import { TableSkeleton } from "@/components/admin/TableStates";
 import { MemberGate } from "@/components/MemberGate";
 import { PageNotFound } from "@/components/PageNotFound";
 import { useMe } from "@/components/StoreUser";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-// The four tabs. Only the open tab is mounted, so only its query is running.
+// The five tabs. Only the open tab is mounted, so only its query is running.
 function AdminTabs() {
   return (
     <>
       <div className="flex flex-col gap-1">
         <h1 className="text-2xl font-semibold tracking-tight">Admin</h1>
         <p className="text-sm text-muted-foreground">
-          Take listings down, look over every loan, mark Trusted Lenders and read
-          the audit log.
+          Take listings down, look over every loan, mark Trusted Lenders, read
+          the audit log and keep an eye on the email automation.
         </p>
       </div>
       <Tabs defaultValue="listings" className="gap-4">
@@ -27,6 +28,7 @@ function AdminTabs() {
           <TabsTrigger value="loans">Loans</TabsTrigger>
           <TabsTrigger value="users">Users</TabsTrigger>
           <TabsTrigger value="audit">Audit log</TabsTrigger>
+          <TabsTrigger value="automation">Automation</TabsTrigger>
         </TabsList>
         <TabsContent value="listings">
           <AdminListings />
@@ -39,6 +41,9 @@ function AdminTabs() {
         </TabsContent>
         <TabsContent value="audit">
           <AuditLogTable />
+        </TabsContent>
+        <TabsContent value="automation">
+          <AutomationHealth />
         </TabsContent>
       </Tabs>
     </>

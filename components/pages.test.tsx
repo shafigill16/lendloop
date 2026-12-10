@@ -1,5 +1,5 @@
 // The pages rendered on the server, in each state they can be in: the tools pages, the loan
-// pages and the admin page with its four tabs. Convex and the router are replaced by stand-ins
+// pages and the admin page with its five tabs. Convex and the router are replaced by stand-ins
 // that answer from `mock`, so no network or browser is needed. Pakistan time, UTC+5, where the
 // day can differ from the day in UTC.
 process.env.TZ = "Asia/Karachi";
@@ -64,10 +64,17 @@ import ToolPage from "@/app/tools/[toolId]/page";
 import ToolsPage from "@/app/tools/page";
 import type { Id } from "@/convex/_generated/dataModel";
 import type { AdminTool, AdminUser, AuditEntry } from "@/convex/admin";
+import type {
+  AutomationHealth as Health,
+  FailedEmail,
+  WorkflowError,
+} from "@/convex/automationAdmin";
+import type { TimelineEntry } from "@/convex/lib/timeline";
 import type { ToolSummary } from "@/convex/tools";
 import { AdminLoans } from "@/components/admin/AdminLoans";
 import { AdminUsers } from "@/components/admin/AdminUsers";
 import { AuditLogTable } from "@/components/admin/AuditLogTable";
+import { AutomationHealth } from "@/components/admin/AutomationHealth";
 import { aLoan } from "@/components/loans/loan.fixtures";
 
 const SIGN_IN = "Sign in to lend or borrow";
@@ -109,8 +116,13 @@ const asked = (name: string) =>
   mock.asked.filter((call) => call.name === name).map((call) => call.args);
 
 // Every admin-only query the page asked, by name. A member who is not an admin must ask none.
+// The automation module has one admin-only query, and the timeline beside it is for members.
 const adminQueries = () =>
-  mock.asked.map((call) => call.name).filter((name) => name.startsWith("admin:"));
+  mock.asked
+    .map((call) => call.name)
+    .filter(
+      (name) => name.startsWith("admin:") || name === "automationAdmin:health",
+    );
 
 afterEach(() => {
   vi.useRealTimers();
@@ -477,13 +489,6 @@ describe("the loan page", () => {
     expect(text).not.toContain("Bob (you)");
   });
 
-  test("has a section for the automation activity, empty for now", () => {
-    mock.answers["loans:get"] = aLoan();
-    const { text } = render(<LoanPage />);
-    expect(text).toContain("Automation activity");
-    expect(text).toContain("Notifications will appear here.");
-  });
-
   test("offers the lender Approve and Decline while the request waits", () => {
     mock.answers["loans:get"] = aLoan(OWNER);
     expect(buttons(render(<LoanPage />).html)).toEqual(["Approve", "Decline"]);
@@ -586,6 +591,177 @@ describe("the loan page", () => {
   });
 });
 
+// Noon on 10 Dec 2026, UTC: what the clock says in the tests of the automation screens, so the
+// times they print ("2 minutes ago") are the same on every run.
+const NOW = Date.UTC(2026, 11, 10, 12, 0);
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+describe("the automation activity on the loan page", () => {
+  const line = (changes: Partial<TimelineEntry> = {}): TimelineEntry => ({
+    key: "outbox:o1",
+    at: NOW - 2 * MINUTE,
+    tone: "done",
+    text: "Approval email sent to Bob",
+    ...changes,
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+    mock.answers["loans:get"] = aLoan({ status: "approved" });
+  });
+
+  test("asks for the entries of the loan being looked at", () => {
+    mock.answers["automationAdmin:timeline"] = [line()];
+    render(<LoanPage />);
+    expect(asked("automationAdmin:timeline")).toEqual([{ loanId: "j57abc" }]);
+  });
+
+  // Nothing is asked of the server for a loan that is not there, or not yet.
+  test("does not ask for them until the loan is there", () => {
+    mock.answers["loans:get"] = undefined;
+    render(<LoanPage />);
+    mock.answers["loans:get"] = null;
+    render(<LoanPage />);
+    expect(asked("automationAdmin:timeline")).toEqual([]);
+  });
+
+  test("lists each entry with how long ago it was, in the order the server gave", () => {
+    mock.answers["automationAdmin:timeline"] = [
+      line({ key: "a", at: NOW - 30_000, text: "Return receipt sent to Bob" }),
+      line({ key: "b", at: NOW - 2 * MINUTE }),
+      line({ key: "c", at: NOW - 5 * HOUR, text: "Request email sent to Ada" }),
+      line({
+        key: "d",
+        at: NOW - 30 * HOUR,
+        text: "Overdue reminder sent to Bob",
+      }),
+      line({
+        key: "e",
+        at: NOW - 6 * DAY,
+        text: "Cancellation email sent to Ada",
+      }),
+    ];
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("Automation activity");
+    expect(text).toContain("Return receipt sent to Bob just now");
+    expect(text).toContain("Approval email sent to Bob 2 minutes ago");
+    expect(text).toContain("Request email sent to Ada 5 hours ago");
+    expect(text).toContain("Overdue reminder sent to Bob yesterday");
+    expect(text).toContain("Cancellation email sent to Ada 6 days ago");
+    expect(html.match(/<li[ >]/g)).toHaveLength(5);
+    const order = [
+      "Return receipt",
+      "Approval email",
+      "Request email",
+      "Overdue",
+      "Cancellation",
+    ];
+    const places = order.map((words) => text.indexOf(words));
+    expect(places).toEqual([...places].sort((a, b) => a - b));
+  });
+
+  // The exact moment is there for software, and for anyone who wants it.
+  test("keeps the exact time of each entry in the markup", () => {
+    mock.answers["automationAdmin:timeline"] = [line()];
+    expect(render(<LoanPage />).html).toMatch(
+      /<time[^>]*datetime="2026-12-10T11:58:00\.000Z"[^>]*>2 minutes ago<\/time>/i,
+    );
+  });
+
+  // The date is the day in UTC, which in Pakistan time (UTC+5) is not yet the day on the wall.
+  test("writes an entry from over a month ago as its date in UTC", () => {
+    mock.answers["automationAdmin:timeline"] = [
+      line({
+        at: Date.UTC(2026, 10, 1, 23, 30),
+        text: "Request email sent to Ada",
+      }),
+    ];
+    const { text } = render(<LoanPage />);
+    expect(text).toContain("Request email sent to Ada 1 Nov 2026");
+  });
+
+  // The icon is only for the eyes. What it stands for is written out for a screen reader, in front
+  // of the entry, so no icon is left without a name.
+  test("says in words what each entry's icon stands for, and hides the icons", () => {
+    mock.answers["automationAdmin:timeline"] = [
+      line({ key: "a", tone: "done", text: "Return receipt sent to Bob" }),
+      line({ key: "b", tone: "waiting", text: "Approval email to Bob queued" }),
+      line({
+        key: "c",
+        tone: "problem",
+        text: "Request email to Ada couldn't be sent",
+      }),
+      line({
+        key: "d",
+        tone: "muted",
+        text: "Not emailed: no address on file",
+      }),
+    ];
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("Done: Return receipt sent to Bob");
+    expect(text).toContain("Waiting: Approval email to Bob queued");
+    expect(text).toContain("Problem: Request email to Ada couldn't be sent");
+    expect(text).toContain("Not sent: Not emailed: no address on file");
+    const icons = html.match(/<svg[^>]*>/g) ?? [];
+    expect(icons.length).toBeGreaterThanOrEqual(4);
+    for (const icon of icons) expect(icon).toContain('aria-hidden="true"');
+  });
+
+  test("lists the entries as a list", () => {
+    mock.answers["automationAdmin:timeline"] = [line()];
+    const { html } = render(<LoanPage />);
+    expect(html).toMatch(/<ul role="list"[^>]*><li[ >]/);
+    expect(html).toMatch(/<h2[^>]*>Automation activity<\/h2>/);
+  });
+
+  test("says so when nothing has been sent", () => {
+    mock.answers["automationAdmin:timeline"] = [];
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("Automation activity");
+    expect(text).toContain("Nothing sent yet.");
+    expect(html).not.toContain("<li");
+  });
+
+  test("is a skeleton until the entries arrive", () => {
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("Automation activity");
+    expect(text).toContain("Loading automation activity");
+    expect(html).toContain('aria-busy="true"');
+    expect(text).not.toContain("Nothing sent yet.");
+  });
+
+  // The page has its own answer for a loan that is not there. The server answers null for one the
+  // person may not see, and there is nothing to add to that.
+  test("shows nothing at all when the server has none to show", () => {
+    mock.answers["automationAdmin:timeline"] = null;
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("Cordless drill");
+    expect(text).not.toContain("Automation activity");
+    expect(text).not.toContain("Nothing sent yet.");
+    expect(text).not.toContain("Loading automation activity");
+    expect(html).not.toContain("<li");
+  });
+
+  // Entries that cannot be loaded must not take the buttons on this page with them.
+  test("keeps the rest of the page when the entries cannot be loaded", () => {
+    mock.answers["loans:get"] = aLoan({ ...OWNER, status: "requested" });
+    mock.answers["automationAdmin:timeline"] = new Error("Server Error");
+    const { html, text } = render(<LoanPage />);
+    expect(text).toContain("Cordless drill");
+    expect(text).toContain("Approve");
+    expect(text).toContain("Automation activity");
+    expect(text).toContain(
+      "Couldn't load this right now. Try reloading the page.",
+    );
+    expect(text).not.toContain("Server Error");
+    expect(text).not.toContain("Nothing sent yet.");
+    expect(html).not.toContain("<li");
+  });
+});
+
 const admin = { ...me, _id: "u9", firstName: "Zed", role: "admin" };
 
 // A listing as an admin sees it: Ada Lovelace's drill, up.
@@ -656,16 +832,23 @@ describe("the admin page for an admin", () => {
     mock.answers["users:me"] = admin;
   });
 
-  test("offers the four tabs, and opens on the listings", () => {
+  test("offers the five tabs, and opens on the listings", () => {
     const { html, text } = render(<AdminPage />);
     expect(tabs(html)).toEqual([
       { name: "Listings", selected: true },
       { name: "Loans", selected: false },
       { name: "Users", selected: false },
       { name: "Audit log", selected: false },
+      { name: "Automation", selected: false },
     ]);
     expect(text).toContain("Admin");
     expect(text).not.toContain("Page not found");
+  });
+
+  test("says in its intro that the automation can be watched here", () => {
+    expect(render(<AdminPage />).text).toContain(
+      "Take listings down, look over every loan, mark Trusted Lenders, read the audit log and keep an eye on the email automation.",
+    );
   });
 
   // Only the open tab is mounted, so the others do not ask the server for anything yet.
@@ -908,5 +1091,470 @@ describe("the audit log tab", () => {
   test("is loading until the log arrives", () => {
     const { text } = render(<AuditLogTable />);
     expect(text).toContain("Loading the audit log");
+  });
+});
+
+describe("the automation tab", () => {
+  const health = (changes: Partial<Health> = {}): Health => ({
+    configured: true,
+    paused: false,
+    emailsToday: 12,
+    emailCap: 80,
+    counts: { pending: 1, delivered: 40, failed: 0, paused: 0, skipped: 3 },
+    failed: [],
+    errors: [],
+    lastReminderAt: NOW - 3 * HOUR,
+    ...changes,
+  });
+
+  const failedEmail = (changes: Partial<FailedEmail> = {}): FailedEmail => ({
+    outboxId: "o1" as Id<"outbox">,
+    at: NOW - 5 * MINUTE,
+    label: "Approval email",
+    toolName: "Cordless drill",
+    attempts: 5,
+    lastError: "HTTP 503",
+    ...changes,
+  });
+
+  const workflowError = (
+    changes: Partial<WorkflowError> = {},
+  ): WorkflowError => ({
+    id: "f1" as Id<"automationFailures">,
+    at: NOW - 2 * HOUR,
+    workflow: "Send loan email",
+    node: "Resend",
+    message: "Invalid API key",
+    ...changes,
+  });
+
+  // The rows of each table in some markup, in order, as the words in each cell.
+  const tables = (html: string) =>
+    html
+      .split("<table")
+      .slice(1)
+      .map((table) =>
+        [...table.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)].map(([, row]) =>
+          [...row.matchAll(/<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/g)].map(
+            ([, cell]) =>
+              cell
+                .replace(/<[^>]*>/g, " ")
+                .replace(/\s+/g, " ")
+                .trim(),
+          ),
+        ),
+      );
+
+  // The words on each button in some markup.
+  const buttonLabels = (html: string) =>
+    [...html.matchAll(/<button[^>]*>([\s\S]*?)<\/button>/g)].map(([, inner]) =>
+      inner.replace(/<[^>]*>/g, "").trim(),
+    );
+
+  const PAUSED =
+    "Automation paused Notifications are held and go out when they're switched back on.";
+  const NOT_SET_UP =
+    "Automation isn't set up here yet. Notifications wait until it is.";
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  });
+
+  test("is a skeleton until the health arrives", () => {
+    const { html, text } = render(<AutomationHealth />);
+    expect(text).toContain("Loading automation status");
+    expect(html).toContain('aria-busy="true"');
+    expect(html).not.toContain("<table");
+    expect(text).not.toContain("No failed notifications.");
+    expect(text).not.toContain("Run overdue reminders now");
+    expect(asked("automationAdmin:health")).toEqual([undefined]);
+  });
+
+  describe("the notices", () => {
+    test("say nothing when the automation is on and running", () => {
+      mock.answers["automationAdmin:health"] = health();
+      const { text } = render(<AutomationHealth />);
+      expect(text).not.toContain("Automation paused");
+      expect(text).not.toContain("isn't set up");
+    });
+
+    test("say the automation is paused, and what that means for the notifications", () => {
+      mock.answers["automationAdmin:health"] = health({ paused: true });
+      const { text } = render(<AutomationHealth />);
+      expect(text).toContain(PAUSED);
+      expect(text).not.toContain("isn't set up");
+    });
+
+    test("say the automation is not set up here, and that notifications wait", () => {
+      mock.answers["automationAdmin:health"] = health({ configured: false });
+      const { text } = render(<AutomationHealth />);
+      expect(text).toContain(NOT_SET_UP);
+      expect(text).not.toContain("Automation paused");
+    });
+
+    // Paused is a decision someone made, and the other is how the app is set up here, so paused is
+    // the first of the two.
+    test("show both when both hold, paused first", () => {
+      mock.answers["automationAdmin:health"] = health({
+        paused: true,
+        configured: false,
+      });
+      const { text } = render(<AutomationHealth />);
+      expect(text).toContain(PAUSED);
+      expect(text).toContain(NOT_SET_UP);
+      expect(text.indexOf(PAUSED)).toBeLessThan(text.indexOf(NOT_SET_UP));
+    });
+
+    // A screen reader hears a notice that turns up while the tab is open, but only if the region
+    // it turns up in was already on the page: so it is there from the first moment, while the tab
+    // is still loading, and the notices are put into it.
+    test("are put into a polite live region that is there before they are", () => {
+      const loading = render(<AutomationHealth />).html;
+      expect(loading).toContain('aria-live="polite"');
+
+      mock.answers["automationAdmin:health"] = health({
+        paused: true,
+        configured: false,
+      });
+      const { html } = render(<AutomationHealth />);
+      const region = html.indexOf('aria-live="polite"');
+      expect(region).toBeGreaterThan(-1);
+      expect(html.indexOf("Automation paused")).toBeGreaterThan(region);
+      expect(html.indexOf("set up here yet")).toBeGreaterThan(region);
+      // And they are above everything else the tab shows.
+      expect(html.indexOf("<dl")).toBeGreaterThan(
+        html.indexOf("set up here yet"),
+      );
+    });
+
+    // Styled as information, not as an error: nothing is broken, and nothing here is an alert.
+    test("are calm: not alerts", () => {
+      mock.answers["automationAdmin:health"] = health({
+        paused: true,
+        configured: false,
+      });
+      const { html } = render(<AutomationHealth />);
+      expect(html).not.toContain('role="alert"');
+      expect(html).not.toContain("text-destructive");
+    });
+  });
+
+  describe("the counts", () => {
+    test("show the five states an email can be in, each with its count", () => {
+      mock.answers["automationAdmin:health"] = health({
+        counts: {
+          pending: 4,
+          delivered: 120,
+          failed: 2,
+          paused: 7,
+          skipped: 15,
+        },
+      });
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain(
+        "Pending 4 Delivered 120 Failed 2 Paused 7 Skipped 15",
+      );
+      expect(html.match(/<dt[ >]/g)).toHaveLength(5);
+      expect(html.match(/<dd[ >]/g)).toHaveLength(5);
+    });
+
+    test("show zero as a count", () => {
+      mock.answers["automationAdmin:health"] = health({
+        counts: { pending: 0, delivered: 0, failed: 0, paused: 0, skipped: 0 },
+      });
+      expect(render(<AutomationHealth />).text).toContain(
+        "Pending 0 Delivered 0 Failed 0 Paused 0 Skipped 0",
+      );
+    });
+
+    // The tile counts the emails that failed every try. The list below also holds the emails the
+    // daily limit turned away and the ones n8n could not send, so the two are different numbers.
+    // Each is shown as it is, and neither is added to the other or set against it.
+    test("are not mixed with the length of the list of failed emails", () => {
+      mock.answers["automationAdmin:health"] = health({
+        counts: { pending: 0, delivered: 9, failed: 2, paused: 0, skipped: 3 },
+        failed: ["o1", "o2", "o3", "o4", "o5"].map((id) =>
+          failedEmail({ outboxId: id as Id<"outbox"> }),
+        ),
+      });
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain(
+        "Pending 0 Delivered 9 Failed 2 Paused 0 Skipped 3",
+      );
+      // The header and the five emails.
+      expect(tables(html)[0]).toHaveLength(6);
+      // The heading of the list carries no count.
+      expect(headings(html)).toEqual([
+        "Failed notifications",
+        "Recent automation errors",
+      ]);
+    });
+  });
+
+  describe("the day's emails and the last reminder run", () => {
+    test("say how many emails went out today, out of how many are allowed", () => {
+      mock.answers["automationAdmin:health"] = health({
+        emailsToday: 12,
+        emailCap: 80,
+      });
+      expect(render(<AutomationHealth />).text).toContain(
+        "Emails today 12 of 80",
+      );
+    });
+
+    test("show the cap the server gives, whatever it is", () => {
+      mock.answers["automationAdmin:health"] = health({
+        emailsToday: 0,
+        emailCap: 50,
+      });
+      expect(render(<AutomationHealth />).text).toContain(
+        "Emails today 0 of 50",
+      );
+    });
+
+    test("say how long ago the reminders last ran", () => {
+      mock.answers["automationAdmin:health"] = health({
+        lastReminderAt: NOW - 3 * HOUR,
+      });
+      expect(render(<AutomationHealth />).text).toContain(
+        "Last reminder run 3 hours ago",
+      );
+      mock.answers["automationAdmin:health"] = health({
+        lastReminderAt: NOW - 20_000,
+      });
+      expect(render(<AutomationHealth />).text).toContain(
+        "Last reminder run just now",
+      );
+    });
+
+    test("say never when the reminders have not run", () => {
+      mock.answers["automationAdmin:health"] = health({ lastReminderAt: null });
+      expect(render(<AutomationHealth />).text).toContain(
+        "Last reminder run never",
+      );
+    });
+  });
+
+  describe("the run button", () => {
+    test("offers to run the overdue reminders now", () => {
+      mock.answers["automationAdmin:health"] = health();
+      expect(buttonLabels(render(<AutomationHealth />).html)).toEqual([
+        "Run overdue reminders now",
+      ]);
+    });
+
+    // Not set up, or paused: the run is still the admin's to ask for, and the server says how it went.
+    test("is there when the automation is paused or not set up", () => {
+      mock.answers["automationAdmin:health"] = health({
+        paused: true,
+        configured: false,
+      });
+      const { html } = render(<AutomationHealth />);
+      expect(buttonLabels(html)).toEqual(["Run overdue reminders now"]);
+      expect(html).not.toContain('disabled=""');
+    });
+  });
+
+  describe("the failed notifications", () => {
+    test("list each one with when, which email, for what, how many tries and why", () => {
+      mock.answers["automationAdmin:health"] = health({
+        failed: [
+          failedEmail(),
+          failedEmail({
+            outboxId: "o2" as Id<"outbox">,
+            at: NOW - 3 * HOUR,
+            label: "Return receipt",
+            toolName: "Ladder",
+            attempts: 1,
+            lastError: "Invalid API key",
+          }),
+          failedEmail({
+            outboxId: "o3" as Id<"outbox">,
+            at: NOW - 30 * HOUR,
+            label: "Request email",
+            toolName: "Removed listing",
+            attempts: 0,
+            lastError: "daily limit reached",
+          }),
+        ],
+      });
+      const [failed] = tables(render(<AutomationHealth />).html);
+      expect(failed).toEqual([
+        ["When", "Email", "Tool", "Tries", "Problem", "Actions"],
+        [
+          "5 minutes ago",
+          "Approval email",
+          "Cordless drill",
+          "5",
+          "HTTP 503",
+          "Retry",
+        ],
+        [
+          "3 hours ago",
+          "Return receipt",
+          "Ladder",
+          "1",
+          "Invalid API key",
+          "Retry",
+        ],
+        [
+          "yesterday",
+          "Request email",
+          "Removed listing",
+          "0",
+          "daily limit reached",
+          "Retry",
+        ],
+      ]);
+    });
+
+    test("keep the order the server gave, newest first", () => {
+      mock.answers["automationAdmin:health"] = health({
+        failed: [
+          failedEmail({
+            outboxId: "o1" as Id<"outbox">,
+            toolName: "Newer",
+            at: NOW - MINUTE,
+          }),
+          failedEmail({
+            outboxId: "o2" as Id<"outbox">,
+            toolName: "Older",
+            at: NOW - DAY,
+          }),
+        ],
+      });
+      const { text } = render(<AutomationHealth />);
+      expect(text.indexOf("Newer")).toBeGreaterThan(-1);
+      expect(text.indexOf("Newer")).toBeLessThan(text.indexOf("Older"));
+    });
+
+    test("give each Retry button a name that says which email it sends again", () => {
+      mock.answers["automationAdmin:health"] = health({
+        failed: [
+          failedEmail(),
+          failedEmail({
+            outboxId: "o2" as Id<"outbox">,
+            label: "Return receipt",
+            toolName: "Ladder",
+          }),
+        ],
+      });
+      const { html } = render(<AutomationHealth />);
+      expect(html).toContain(
+        'aria-label="Retry Approval email for Cordless drill"',
+      );
+      expect(html).toContain('aria-label="Retry Return receipt for Ladder"');
+      // The words on the buttons themselves are the short ones.
+      expect(buttonLabels(html)).toEqual([
+        "Run overdue reminders now",
+        "Retry",
+        "Retry",
+      ]);
+    });
+
+    test("have the exact moment of each failure in the markup", () => {
+      mock.answers["automationAdmin:health"] = health({
+        failed: [failedEmail()],
+      });
+      expect(render(<AutomationHealth />).html).toMatch(
+        /<time[^>]*datetime="2026-12-10T11:55:00\.000Z"[^>]*>5 minutes ago<\/time>/i,
+      );
+    });
+
+    // n8n's own message can be up to 500 characters. All of it is shown, and it wraps.
+    test("show a long problem in full", () => {
+      const long = `Bad request: ${"x".repeat(487)}`;
+      expect(long).toHaveLength(500);
+      mock.answers["automationAdmin:health"] = health({
+        failed: [failedEmail({ lastError: long })],
+      });
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain(long);
+      expect(html).toMatch(/<td[^>]*wrap-anywhere[^>]*>Bad request/);
+    });
+
+    test("show a problem as the words it holds, never as markup", () => {
+      mock.answers["automationAdmin:health"] = health({
+        failed: [failedEmail({ lastError: "<img src=x onerror=alert(1)>" })],
+      });
+      const { html } = render(<AutomationHealth />);
+      expect(html).not.toContain("<img");
+      expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    });
+
+    test("say so when there are none", () => {
+      mock.answers["automationAdmin:health"] = health({ failed: [] });
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain("Failed notifications");
+      expect(text).toContain("No failed notifications.");
+      expect(buttonLabels(html)).toEqual(["Run overdue reminders now"]);
+    });
+  });
+
+  describe("the recent automation errors", () => {
+    test("list each one with its workflow, node, message and when", () => {
+      mock.answers["automationAdmin:health"] = health({
+        errors: [
+          workflowError(),
+          workflowError({
+            id: "f2" as Id<"automationFailures">,
+            at: NOW - 2 * DAY,
+            workflow: "Run reminders now",
+            node: undefined,
+            message: "timeout",
+          }),
+        ],
+      });
+      const { text, html } = render(<AutomationHealth />);
+      expect(text).toContain("Recent automation errors");
+      const errors = tables(html)[0];
+      expect(errors[0]).toEqual(["Workflow", "Node", "Message", "When"]);
+      expect(errors[1]).toEqual([
+        "Send loan email",
+        "Resend",
+        "Invalid API key",
+        "2 hours ago",
+      ]);
+      // No node is a dash for the eyes, and these words for a screen reader.
+      expect(errors[2][0]).toBe("Run reminders now");
+      expect(errors[2][1]).toContain("No node");
+      expect(errors[2].slice(2)).toEqual(["timeout", "2 days ago"]);
+    });
+
+    test("say so when there are none", () => {
+      mock.answers["automationAdmin:health"] = health({ errors: [] });
+      const { html, text } = render(<AutomationHealth />);
+      expect(text).toContain("Recent automation errors");
+      expect(text).toContain("No errors reported.");
+      expect(html).not.toContain("<table");
+    });
+
+    test("sit under the failed notifications, each under its own heading", () => {
+      mock.answers["automationAdmin:health"] = health({
+        failed: [failedEmail()],
+        errors: [workflowError()],
+      });
+      const { html } = render(<AutomationHealth />);
+      expect(headings(html)).toEqual([
+        "Failed notifications",
+        "Recent automation errors",
+      ]);
+      expect(tables(html)).toHaveLength(2);
+    });
+  });
+
+  // The ids are what the buttons send and what React keeps its rows by. They are never printed.
+  test("prints no id and no address", () => {
+    mock.answers["automationAdmin:health"] = health({
+      failed: [failedEmail({ outboxId: "o57rawoutbox0id" as Id<"outbox"> })],
+      errors: [
+        workflowError({ id: "f57rawfailure0id" as Id<"automationFailures"> }),
+      ],
+    });
+    const { html } = render(<AutomationHealth />);
+    expect(html).not.toContain("o57raw");
+    expect(html).not.toContain("f57raw");
+    expect(html).not.toContain("@");
   });
 });

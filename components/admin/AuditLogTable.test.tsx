@@ -8,10 +8,12 @@ describe("actionLabel", () => {
     expect(actionLabel("user.untrusted")).toBe("Trusted Lender removed");
     expect(actionLabel("user.admin_granted")).toBe("Admin granted");
     expect(actionLabel("user.admin_revoked")).toBe("Admin revoked");
-    expect(actionLabel("automation.retried")).toBe("Email retried");
-    expect(actionLabel("automation.reminders_run")).toBe("Reminders run");
-    expect(actionLabel("automation.paused")).toBe("Emails paused");
-    expect(actionLabel("automation.resumed")).toBe("Emails resumed");
+    expect(actionLabel("automation.retried")).toBe("Notification retried");
+    expect(actionLabel("automation.reminders_run")).toBe(
+      "Overdue reminders run",
+    );
+    expect(actionLabel("automation.paused")).toBe("Notifications paused");
+    expect(actionLabel("automation.resumed")).toBe("Notifications resumed");
   });
 
   test("shows an action it has no words for as it was stored", () => {

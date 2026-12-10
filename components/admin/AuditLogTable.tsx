@@ -23,10 +23,10 @@ const ACTION_LABELS: Record<AuditAction, string> = {
   "user.untrusted": "Trusted Lender removed",
   "user.admin_granted": "Admin granted",
   "user.admin_revoked": "Admin revoked",
-  "automation.retried": "Email retried",
-  "automation.reminders_run": "Reminders run",
-  "automation.paused": "Emails paused",
-  "automation.resumed": "Emails resumed",
+  "automation.retried": "Notification retried",
+  "automation.reminders_run": "Overdue reminders run",
+  "automation.paused": "Notifications paused",
+  "automation.resumed": "Notifications resumed",
 };
 
 // An action this page has no words for is shown as it was stored rather than hidden.
