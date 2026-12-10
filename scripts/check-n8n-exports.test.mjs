@@ -109,6 +109,30 @@ describe("a workflow that breaks no rule", () => {
     });
     expect(checkWorkflow(text)).toEqual([]);
   });
+
+  test("a snake_case word that happens to hold re_ is not a Resend key", () => {
+    // "more_reminder_notifications" holds re_ followed by more than 16 word characters.
+    const text = broken((w) => {
+      nodeOf(w, "n8n-nodes-base.httpRequest").parameters.note = "more_reminder_notifications";
+    });
+    expect(checkWorkflow(text)).toEqual([]);
+  });
+});
+
+describe("where a Resend key is still found", () => {
+  // A real key follows a quote, an equals sign, a space or "Bearer ", never a letter or a digit.
+  test.each([
+    ["on its own", FAKE_RESEND_KEY],
+    ["after an equals sign", "key=" + FAKE_RESEND_KEY],
+    ["in quotes", `'${FAKE_RESEND_KEY}'`],
+    ["after a space", "send with " + FAKE_RESEND_KEY],
+    ["after Bearer", "Bearer " + FAKE_RESEND_KEY],
+  ])("%s", (_, text) => {
+    const problems = checkWorkflow(
+      broken((w) => (nodeOf(w, "n8n-nodes-base.httpRequest").parameters.apiKey = text)),
+    );
+    expect(problems).toContainEqual(expect.stringContaining("Resend API key"));
+  });
 });
 
 describe("one problem for each rule", () => {

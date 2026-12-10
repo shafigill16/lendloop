@@ -153,12 +153,14 @@ export function rotateSigningSecrets(envText) {
   return renderEnv(envText, values);
 }
 
-// The text with every secret in it replaced by ***.
+// The text with every secret in it replaced by ***. The longest secret goes first, so that one which
+// holds another is hidden whole and not left in pieces by the shorter one.
 export function redact(text, secrets) {
+  const hidden = secrets
+    .filter((secret) => typeof secret === "string" && secret !== "")
+    .sort((a, b) => b.length - a.length);
   let out = text;
-  for (const secret of secrets) {
-    if (typeof secret === "string" && secret !== "") out = out.split(secret).join("***");
-  }
+  for (const secret of hidden) out = out.split(secret).join("***");
   return out;
 }
 
@@ -210,8 +212,8 @@ function loadWorkflows(folder, config) {
 
 // What `n8n import:credentials` is given: plain objects, which n8n encrypts with the instance key as
 // it stores them. The two signing credentials are written each time, so a rotated secret replaces
-// the old one. Resend API is left out once it exists, because the key in it is one that Shafi
-// pasted into the editor and this script does not have.
+// the old one. Resend API is left out once it exists, because the key in it is one that the
+// operator pasted into the editor and this script does not have.
 export function credentialRecords(env, { resendExists }) {
   const records = [
     {
@@ -262,27 +264,57 @@ export function runConvex({ env, inboundOnly = false, setVariable, log = console
 
 // ---- n8n -------------------------------------------------------------------------------------
 
+const removeFolderNow = (folder) => rmSync(folder, { recursive: true, force: true });
+
 // Copies `content` into the n8n container as a file, calls `work` with the file's path in there, and
 // then deletes the file on both sides, whether `work` succeeded or not. The copy on this PC is in the
 // system's temp folder, so nothing that carries a secret or the operator's address stays in the
-// project.
-export function withFileInContainer(compose, name, content, work) {
+// project. `removeFolder` deletes that folder; it is a parameter so a test can make it fail.
+//
+// Each copy is deleted in a try of its own, so that neither delete can stop the other or hide the
+// first failure. A copy that cannot be deleted is not passed over: the one in the container holds
+// the secrets in plain text and stays in the container's writable layer through a stop and a start.
+// So it is reported, with the command that deletes it. When `work` failed, its error stays the
+// main message and the note follows it. When `work` went fine, the note is the error.
+export function withFileInContainer(compose, name, content, work, { removeFolder = removeFolderNow } = {}) {
   const folder = mkdtempSync(path.join(tmpdir(), "lendloop-n8n-"));
   const hostFile = path.join(folder, name);
   const containerFile = `/tmp/lendloop-${randomBytes(6).toString("hex")}-${name}`;
+  let result;
+  let failure = null;
   try {
     writeFileSync(hostFile, content, { mode: 0o600 });
     compose(["cp", hostFile, `n8n:${containerFile}`]);
-    return work(containerFile);
-  } finally {
-    try {
-      // docker cp makes the file as root, and /tmp only lets its owner delete a file.
-      compose(["exec", "-T", "--user", "root", "n8n", "rm", "-f", containerFile]);
-    } catch {
-      // The failure worth reporting is the one from `work`, if there was one.
-    }
-    rmSync(folder, { recursive: true, force: true });
+    result = work(containerFile);
+  } catch (error) {
+    failure = error instanceof Error ? error : new Error(String(error));
   }
+
+  const left = [];
+  try {
+    // docker cp makes the file as root, and /tmp only lets its owner delete a file.
+    compose(["exec", "-T", "--user", "root", "n8n", "rm", "-f", containerFile]);
+  } catch {
+    left.push(
+      `The copy of ${name} in the n8n container may still be there, and it holds secrets or an address. ` +
+        `Delete it, in the n8n folder, with:\n  docker compose exec --user root n8n rm -f ${containerFile}`,
+    );
+  }
+  try {
+    removeFolder(folder);
+  } catch {
+    left.push(`The copy of ${name} on this PC may still be there, in ${folder}. Delete that folder.`);
+  }
+
+  if (left.length === 0) {
+    if (failure !== null) throw failure;
+    return result;
+  }
+  if (failure === null) {
+    throw new Error(`The step with ${name} went through, but a copy of it could not be deleted.\n${left.join("\n")}`);
+  }
+  failure.message += `\n${left.join("\n")}`;
+  throw failure;
 }
 
 const n8nCli = (...args) => ["exec", "-T", "n8n", "n8n", ...args];
@@ -381,9 +413,11 @@ export function runProgram(command, args, { cwd, input, secrets = [] } = {}) {
     throw new Error(redact(`could not run ${command}: ${result.error.code ?? result.error.message}`, secrets));
   }
   if (result.status !== 0) {
-    const said = (result.stderr.trim() || result.stdout.trim()).slice(-2000);
     const how = result.status === null ? `signal ${result.signal}` : `exit code ${result.status}`;
-    throw new Error(redact(`${command} ${args.join(" ")} failed with ${how}\n${said}`, secrets));
+    // The secrets are hidden in all of the output before its end is cut. Cut first, and a secret that
+    // straddles the cut would be left in part, which is as good as whole.
+    const said = redact(result.stderr.trim() || result.stdout.trim(), secrets).slice(-2000);
+    throw new Error(`${redact(`${command} ${args.join(" ")} failed with ${how}`, secrets)}\n${said}`);
   }
   return result.stdout;
 }

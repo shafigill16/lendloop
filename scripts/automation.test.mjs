@@ -215,6 +215,13 @@ describe("redact", () => {
   test("ignores an empty secret, which would otherwise match between every letter", () => {
     expect(redact("all fine", ["", undefined])).toBe("all fine");
   });
+
+  test("hides a longer secret whole when it contains a shorter one, whichever is listed first", () => {
+    const short = "abcdefgh";
+    const long = "abcdefghijklmnop";
+    expect(redact(`token ${long} end`, [short, long])).toBe("token *** end");
+    expect(redact(`token ${long} end`, [long, short])).toBe("token *** end");
+  });
 });
 
 describe("runProgram", () => {
@@ -247,6 +254,42 @@ describe("runProgram", () => {
     const script = "console.log('refused ' + process.argv[1]); process.exit(1)";
     expect(() => node(script, [SIGN_OUT], { secrets: [SIGN_OUT] })).toThrow(/refused \*\*\*/);
     expect(() => node(script, [SIGN_OUT], { secrets: [SIGN_OUT] })).not.toThrow(new RegExp(SIGN_OUT));
+  });
+
+  test("hides a secret that straddles the cut in long output, because it hides before it cuts", () => {
+    // 64 made-up characters with no doubled letter, so that any piece of it left behind would show. It is
+    // put together from short pieces so that a secret scanner does not take the line for a real key.
+    const secret = ["01234567", "89abcdef"].join("").repeat(4);
+    // 300 + 64 + 1938 characters on stderr. The last 2000 of them start two characters into the secret,
+    // which would leave 62 of its 64 characters if the cut were made first.
+    const script = "console.error('x'.repeat(300) + process.argv[1] + 'y'.repeat(1938)); process.exit(2)";
+
+    let error;
+    try {
+      node(script, [secret], { secrets: [secret] });
+    } catch (caught) {
+      error = caught;
+    }
+
+    for (const piece of [secret, secret.slice(2), secret.slice(0, 62), secret.slice(16, 48)]) {
+      expect(error.message).not.toContain(piece);
+    }
+    for (let start = 0; start + 12 <= secret.length; start += 1) {
+      expect(error.message).not.toContain(secret.slice(start, start + 12));
+    }
+    expect(error.message).toContain("***");
+    expect(error.message).toContain("y".repeat(1900));
+  });
+
+  test("still shows only the end of output that is long", () => {
+    let error;
+    try {
+      node("console.error('a'.repeat(3000) + 'THE END'); process.exit(1)");
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error.message).toContain("THE END");
+    expect(error.message.length).toBeLessThan(2500);
   });
 
   test("says so when the program is not there", () => {
@@ -618,6 +661,111 @@ describe("withFileInContainer", () => {
 
     const after = readdirSync(tmpdir()).filter((name) => name.startsWith("lendloop-n8n-"));
     expect(after).toEqual(before);
+  });
+
+  // What the user is told when a copy cannot be deleted. The container copy holds the secrets in plain
+  // text and stays in the container's writable layer, through a stop and a start, until it is deleted.
+  const caught = (call) => {
+    try {
+      call();
+    } catch (error) {
+      return error;
+    }
+    return undefined;
+  };
+  const deleteCommand = (containerPath) => `docker compose exec --user root n8n rm -f ${containerPath}`;
+
+  test("when the work went fine but the container copy cannot be deleted, fails, naming the file and how to delete it", () => {
+    const { compose, copied } = fakeCompose({ failOn: "rm" });
+
+    const error = caught(() =>
+      withFileInContainer(compose, "credentials.json", `{"hmacSecret":"${SIGN_IN}"}`, () => "worked"),
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    const [containerPath, copy] = Object.entries(copied)[0];
+    expect(error.message).toContain(containerPath);
+    expect(error.message).toContain(deleteCommand(containerPath));
+    expect(error.message).toMatch(/went through/);
+    // It names the file and never what is in it.
+    expect(error.message).not.toContain(SIGN_IN);
+    // The copy on this PC is deleted all the same.
+    expect(existsSync(copy.from)).toBe(false);
+  });
+
+  test("when the work failed and the container copy cannot be deleted either, the failure stays the main message and the way to delete the file follows", () => {
+    const { compose, copied } = fakeCompose({ failOn: "rm" });
+
+    const error = caught(() =>
+      withFileInContainer(compose, "credentials.json", "{}", () => {
+        throw new Error("import broke");
+      }),
+    );
+
+    const [containerPath, copy] = Object.entries(copied)[0];
+    expect(error.message.split("\n")[0]).toBe("import broke");
+    expect(error.message).toContain(deleteCommand(containerPath));
+    expect(existsSync(copy.from)).toBe(false);
+  });
+
+  test("a failure to delete the copy on this PC cannot hide the first failure or stop the container copy being deleted", () => {
+    const { compose, calls, copied } = fakeCompose();
+    let stuckFolder;
+    const removeFolder = (folder) => {
+      stuckFolder = folder;
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    };
+
+    try {
+      const error = caught(() =>
+        withFileInContainer(
+          compose,
+          "credentials.json",
+          "{}",
+          () => {
+            throw new Error("import broke");
+          },
+          { removeFolder },
+        ),
+      );
+
+      const [containerPath] = Object.keys(copied);
+      expect(error.message.split("\n")[0]).toBe("import broke");
+      expect(error.message).toContain(stuckFolder);
+      expect(calls.some((args) => args.includes("rm") && args.includes(containerPath))).toBe(true);
+    } finally {
+      rmSync(stuckFolder, { recursive: true, force: true });
+    }
+  });
+
+  test("when the work went fine but the copy on this PC cannot be deleted, fails, saying where it is", () => {
+    const { compose } = fakeCompose();
+    let stuckFolder;
+    const removeFolder = (folder) => {
+      stuckFolder = folder;
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    };
+
+    try {
+      const error = caught(() =>
+        withFileInContainer(compose, "credentials.json", `{"hmacSecret":"${SIGN_IN}"}`, () => "worked", {
+          removeFolder,
+        }),
+      );
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toContain(stuckFolder);
+      expect(error.message).toMatch(/went through/);
+      expect(error.message).not.toContain(SIGN_IN);
+    } finally {
+      rmSync(stuckFolder, { recursive: true, force: true });
+    }
+  });
+
+  test("returns what the work returned, and says nothing more, when both copies are deleted", () => {
+    const { compose } = fakeCompose();
+
+    expect(withFileInContainer(compose, "credentials.json", "{}", () => "worked")).toBe("worked");
   });
 });
 

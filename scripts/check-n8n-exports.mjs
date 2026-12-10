@@ -23,7 +23,9 @@ const NEEDS_ERROR_WORKFLOW = [WORKFLOW_IDS.notify, WORKFLOW_IDS.remind];
 
 // What must not appear in any text of a workflow, and what to call it when it does.
 const FORBIDDEN_TEXT = [
-  [/re_[A-Za-z0-9_]{16,}/, "looks like a Resend API key"],
+  // A key follows a quote, an equals sign, a space or "Bearer ", never a letter or a digit, so those
+  // are kept out in front of it: words such as `more_reminder_notifications` hold re_ and are not keys.
+  [/(?<![A-Za-z0-9])re_[A-Za-z0-9_]{16,}/, "looks like a Resend API key"],
   [/[0-9a-f]{64}/i, "holds a run of 64 hex characters, which is the shape of a signing secret"],
   [/Bearer [A-Za-z0-9._~+/=-]{16,}/i, "holds a Bearer token"],
   [/-----BEGIN/, "holds a private key"],
