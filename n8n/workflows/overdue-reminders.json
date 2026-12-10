@@ -1,0 +1,623 @@
+{
+  "id": "lendloopRemind01",
+  "name": "LendLoop · Overdue reminders",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "0bf04a00-810b-4162-8012-1a28bf2d1782",
+      "name": "Every day at 08:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-run-reminders",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "f3dcec67-5c61-4a87-86cb-3bca6710eb12",
+      "name": "Run reminders webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.3,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "93ea3285-069f-47ec-8b81-0b9e877c605c"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Rebuilds the text the app signed from the request as it arrived: the timestamp, the method and\n// path of this webhook, and the body exactly as sent. Whether the request is any good is decided\n// by Check signature, once the Crypto step has made the HMAC of this text.\nconst PATH = \"/webhook/lendloop-run-reminders\";\n\nconst item = $input.first();\nconst headers = item.json.headers || {};\n// null when a header was not sent, which is how the app's own check reads a missing one.\nconst header = (name) => (typeof headers[name] === \"string\" ? headers[name] : null);\n\n// The body is read as the bytes that were sent and decoded as UTF-8, which is how the app signed\n// it. A request without a body has no binary data, and its body is empty.\nlet body = \"\";\nif (item.binary && item.binary.data) {\n  body = (await this.helpers.getBinaryDataBuffer(0, \"data\")).toString(\"utf8\");\n}\n\nconst timestamp = header(\"x-lendloop-timestamp\");\nreturn [\n  {\n    json: {\n      timestamp,\n      signature: header(\"x-lendloop-signature\"),\n      body,\n      canonical: (timestamp === null ? \"\" : timestamp) + \"\\nPOST\\n\" + PATH + \"\\n\" + body,\n    },\n  },\n];"
+      },
+      "id": "6d96f952-13da-4e68-84d6-53a62742d149",
+      "name": "Build signed string",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.canonical }}",
+        "dataPropertyName": "expected",
+        "encoding": "hex"
+      },
+      "id": "0af5152f-7185-4845-899b-76c95d7b45ec",
+      "name": "Expected signature",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "lendloopInSign01",
+          "name": "LendLoop inbound signing"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Decides whether the request came from the app. The headers have to be there and well formed, the\n// timestamp within five minutes of now, and the signature the one the Crypto step made from the\n// signed text. The checks run in the order the app's own check runs them, and the body is not read\n// until the signature is good.\nconst crypto = require(\"crypto\");\nconst MAX_SKEW_MS = 300 * 1000;\n\nconst { timestamp, signature, body, expected } = $input.first().json;\nconst refuse = (reason) => [{ json: { valid: false, reason, payload: null } }];\n\nif (typeof timestamp !== \"string\" || typeof signature !== \"string\") return refuse(\"missing\");\nif (\n  !/^\\d+$/.test(timestamp) ||\n  String(Number(timestamp)) !== timestamp ||\n  !/^v1=[0-9a-f]{64}$/.test(signature)\n) {\n  return refuse(\"malformed\");\n}\nif (Math.abs(Date.now() - Number(timestamp) * 1000) > MAX_SKEW_MS) return refuse(\"stale\");\n\n// Both signatures are bytes written as hex, and are compared as bytes, in constant time.\n// timingSafeEqual throws when the two lengths differ, so the lengths are compared first. The value\n// the Crypto step made is 32 bytes. Anything else, such as nothing at all, is a mismatch.\nconst received = Buffer.from(signature.slice(3), \"hex\");\nconst made = Buffer.from(typeof expected === \"string\" ? expected : \"\", \"hex\");\nif (made.length !== received.length || !crypto.timingSafeEqual(received, made)) {\n  return refuse(\"mismatch\");\n}\n\nlet payload;\ntry {\n  payload = JSON.parse(body);\n} catch (error) {\n  return refuse(\"bad_body\");\n}\nif (payload === null || typeof payload !== \"object\" || Array.isArray(payload)) {\n  return refuse(\"bad_body\");\n}\nreturn [{ json: { valid: true, reason: null, payload } }];"
+      },
+      "id": "1f938e7e-ccee-4ac3-8fc1-98394013b771",
+      "name": "Check signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 4
+          },
+          "conditions": [
+            {
+              "id": "fbd5f81d-d3cc-4f12-8cf0-77c9a8f7e1ae",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "0a8ecf05-9176-490f-8a68-afbb60730369",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "5e9650a9-b9ce-4cb9-8771-e8d7511dfe90",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1100,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"accepted\":true}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "5d9ad615-7da3-4341-88cb-a439ba86faf7",
+      "name": "Respond 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1100,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Writes the request for the loans that are overdue: GET /automation/overdue, which has no body.\n// The text that is signed is the timestamp, the method, the path and an empty body.\nconst timestamp = String(Math.floor(Date.now() / 1000));\nreturn [{ json: { timestamp, canonical: timestamp + \"\\nGET\\n/automation/overdue\\n\" } }];"
+      },
+      "id": "c9561256-6f18-4e0a-849a-843bf9dd4021",
+      "name": "Build overdue request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.canonical }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "79dc4c34-d897-4c27-8f6f-0da6b35999f8",
+      "name": "Sign overdue request",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        360
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "lendloopOutSig01",
+          "name": "LendLoop outbound signing"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "__LENDLOOP_API_URL__/automation/overdue",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ 'v1=' + $json.signature }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "30388b67-bf74-42bc-8355-38a7ca554434",
+      "name": "Fetch overdue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1760,
+        360
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "reminders",
+        "include": "noOtherFields",
+        "options": {}
+      },
+      "id": "161bca13-787a-4075-8d97-a74809525ec2",
+      "name": "Split Out",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Writes the email for one overdue loan. The reminder is what the app sent for it. The key is the\n// loan and the day, so the same reminder sent twice on a day is one email for Resend. The\n// sender's address is filled in when the workflow is imported.\nconst FROM = \"__EMAIL_FROM__\";\nconst MONTHS = [\"Jan\", \"Feb\", \"Mar\", \"Apr\", \"May\", \"Jun\", \"Jul\", \"Aug\", \"Sep\", \"Oct\", \"Nov\", \"Dec\"];\n\n// Names and tool titles are typed by people. Whatever they hold, a value becomes one line.\nconst one = (value) => String(value).replace(/[\\s\\u0000-\\u001f\\u007f]+/g, \" \").trim();\nconst filled = (value) => typeof value === \"string\" && one(value) !== \"\";\nconst isObject = (value) => typeof value === \"object\" && value !== null;\n\n// \"2026-12-07\" as \"7 Dec 2026\", and \"\" for anything that is not a date.\nconst date = (value) => {\n  const match = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(typeof value === \"string\" ? value : \"\");\n  if (!match) return \"\";\n  const month = Number(match[2]);\n  const day = Number(match[3]);\n  return month >= 1 && month <= 12 && day >= 1 && day <= 31\n    ? day + \" \" + MONTHS[month - 1] + \" \" + match[1]\n    : \"\";\n};\n\nconst r = $json;\nconst bad = [];\nfor (const name of [\"loanId\", \"date\", \"toolName\", \"link\"]) {\n  if (!filled(r[name])) bad.push(name);\n}\nif (!isObject(r.recipient)) {\n  bad.push(\"recipient\");\n} else {\n  if (!filled(r.recipient.firstName)) bad.push(\"recipient.firstName\");\n  if (!filled(r.recipient.email)) bad.push(\"recipient.email\");\n}\n// Only the names of the parts are said, so no name or address of a person gets into an error.\nif (bad.length > 0) throw new Error(\"The reminder is missing or has a bad: \" + bad.join(\", \"));\n\nconst tool = one(r.toolName);\nconst due = date(r.endDate);\nconst days = r.daysOverdue;\nconst ago = Number.isInteger(days) && days >= 1 ? days + (days === 1 ? \" day ago\" : \" days ago\") : \"\";\nconst owner = filled(r.ownerFirstName) ? one(r.ownerFirstName) : \"the owner\";\nconst dueOn = due === \"\" ? \"\" : \" on \" + due;\n\nreturn {\n  json: {\n    loanId: r.loanId,\n    date: r.date,\n    idempotencyKey: \"overdue:\" + r.loanId + \":\" + r.date,\n    from: FROM,\n    to: r.recipient.email.trim(),\n    subject: \"Reminder: \" + tool + \" was due back\" + dueOn,\n    text: [\n      \"Hi \" + one(r.recipient.firstName) + \",\",\n      \"\",\n      \"Your loan of \" + tool + \" was due back\" + dueOn + (ago === \"\" ? \"\" : \" (\" + ago + \")\") +\n        \". Please return it to \" + owner + \", or ask them to mark it returned, here:\",\n      \"\",\n      one(r.link),\n      \"\",\n      \"LendLoop\",\n    ].join(\"\\n\"),\n  },\n};"
+      },
+      "id": "9ad2d8ec-9f5c-4e95-8a09-13834d95335f",
+      "name": "Compose reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ from: $json.from, to: [$json.to], subject: $json.subject, text: $json.text }) }}",
+        "options": {
+          "timeout": 10000,
+          "batching": {
+            "batch": {
+              "batchSize": 5,
+              "batchInterval": 1000
+            }
+          }
+        }
+      },
+      "id": "e46f89fb-d0f0-4cbc-8a39-132fff478b2a",
+      "name": "Send reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2420,
+        360
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "lendloopResend01",
+          "name": "Resend API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Tells the app that the email went out. Which email it was is read from the one that was sent: the\n// HTTP step's own answer is only Resend's id for it.\nconst sent = $(\"Compose reminder\").item.json;\nreturn { json: { kind: \"reminder\", loanId: sent.loanId, date: sent.date, outcome: \"sent\" } };"
+      },
+      "id": "bea9a167-c536-40b1-845a-f0b7696fca8a",
+      "name": "Result sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Tells the app that the email did not go out, and why in a few words: the HTTP status that Resend\n// answered with and the machine name it gave the error, such as validation_error. Resend's own\n// message is left out, because it can quote the address it refused. With no status at all, n8n\n// never got an answer.\n//\n// This is the HTTP step's error output. n8n puts the answer in `details`: `httpCode` is the status\n// as text, and `body` is what Resend sent, as JSON when it was JSON. When there was no answer there\n// is no status, and `error.status` is missing too.\nconst failure = $json;\nconst sent = $(\"Compose reminder\").item.json;\n\nconst details = failure.details || {};\nconst raw = failure.error || {};\nconst status = Number(details.httpCode || raw.status);\nconst body = details.body && typeof details.body === \"object\" ? details.body : {};\nconst name = typeof body.name === \"string\" && /^[A-Za-z0-9_]{1,64}$/.test(body.name) ? body.name : \"\";\nconst error =\n  Number.isInteger(status) && status >= 100 && status <= 599\n    ? \"Resend \" + status + (name === \"\" ? \"\" : \" \" + name)\n    : \"network error\";\n\nreturn { json: { kind: \"reminder\", loanId: sent.loanId, date: sent.date, outcome: \"failed\", error } };"
+      },
+      "id": "87256b88-cca1-4ef4-8b9c-b4962ab0f1e5",
+      "name": "Result failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Writes the request that tells the app how one email went: the body, which is signed and sent\n// exactly as it is here, and the text that is signed for POST /automation/results. Only what the\n// app asks for goes in, and nothing that is empty or null.\n//\n// Text that came from n8n or Resend can hold an address. An address is masked as [email], and the\n// text is trimmed and cut to 500 characters, the most the app keeps. The address is masked first,\n// so that no part of one is left at the cut.\nconst EMAIL_LIKE = /[^\\s<>()[\\]\\\\,;:\"'`]+@[^\\s<>()[\\]\\\\,;:\"'`]+/g;\nconst scrub = (text) =>\n  String(text === undefined || text === null ? \"\" : text)\n    .replace(EMAIL_LIKE, \"[email]\")\n    .trim()\n    .slice(0, 500);\n\nconst result = $json;\nconst report = { kind: result.kind };\nif (result.kind === \"notification\") {\n  report.eventId = result.eventId;\n} else {\n  report.loanId = result.loanId;\n  report.date = result.date;\n}\nreport.outcome = result.outcome;\n// Only an email that failed has an error, and only when there is something left to say.\nconst error = result.outcome === \"failed\" ? scrub(result.error) : \"\";\nif (error !== \"\") report.error = error;\n\nconst body = JSON.stringify(report);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nreturn {\n  json: { body, timestamp, canonical: timestamp + \"\\nPOST\\n/automation/results\\n\" + body },\n};"
+      },
+      "id": "357f6411-f7a3-4ed4-8f49-6a9499a24f48",
+      "name": "Build result request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.canonical }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "4587087c-29d9-4358-8cf3-9b3f16325d96",
+      "name": "Sign result request",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        3080,
+        360
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "lendloopOutSig01",
+          "name": "LendLoop outbound signing"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "__LENDLOOP_API_URL__/automation/results",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ 'v1=' + $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "7d3f3e34-d5b8-4828-84b9-fb654cc36ed3",
+      "name": "Report result",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        3300,
+        360
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    }
+  ],
+  "connections": {
+    "Every day at 08:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Build overdue request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run reminders webhook": {
+      "main": [
+        [
+          {
+            "node": "Build signed string",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build signed string": {
+      "main": [
+        [
+          {
+            "node": "Expected signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expected signature": {
+      "main": [
+        [
+          {
+            "node": "Check signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Respond 202",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 202": {
+      "main": [
+        [
+          {
+            "node": "Build overdue request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build overdue request": {
+      "main": [
+        [
+          {
+            "node": "Sign overdue request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign overdue request": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue": {
+      "main": [
+        [
+          {
+            "node": "Split Out",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Out": {
+      "main": [
+        [
+          {
+            "node": "Compose reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose reminder": {
+      "main": [
+        [
+          {
+            "node": "Send reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reminder": {
+      "main": [
+        [
+          {
+            "node": "Result sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Result failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result sent": {
+      "main": [
+        [
+          {
+            "node": "Build result request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Result failed": {
+      "main": [
+        [
+          {
+            "node": "Build result request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build result request": {
+      "main": [
+        [
+          {
+            "node": "Sign result request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign result request": {
+      "main": [
+        [
+          {
+            "node": "Report result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "lendloopErrors01"
+  }
+}

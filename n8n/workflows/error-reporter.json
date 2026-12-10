@@ -1,0 +1,184 @@
+{
+  "id": "lendloopErrors01",
+  "name": "LendLoop · Error reporter",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "9dc36f3b-ed2d-49f3-8eee-819a621377c2",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Writes what the app is told about a run that failed, as the request to sign for\n// POST /automation/failures, and the email to the operator about it. Both say the same: the\n// workflow, the last node, the message and the run.\n//\n// The sender and the operator's address are filled in when the workflow is imported. Text from n8n\n// can hold an address, so an address is masked as [email], and the text is trimmed and cut to 500\n// characters, the most the app keeps.\nconst FROM = \"__EMAIL_FROM__\";\nconst OPERATOR = \"__OPERATOR_EMAIL__\";\nconst EMAIL_LIKE = /[^\\s<>()[\\]\\\\,;:\"'`]+@[^\\s<>()[\\]\\\\,;:\"'`]+/g;\nconst scrub = (text) =>\n  String(text === undefined || text === null ? \"\" : text)\n    .replace(EMAIL_LIKE, \"[email]\")\n    .trim()\n    .slice(0, 500);\nconst one = (value) => String(value).replace(/[\\s\\u0000-\\u001f\\u007f]+/g, \" \").trim();\n\nconst data = $json;\nconst execution = data.execution || {};\nconst workflow = data.workflow || {};\n// A trigger that fails reports itself in `trigger`, and there is no execution to speak of.\nconst trigger = data.trigger && data.trigger.error ? data.trigger.error : {};\n\n// A run that was not saved has no id, so one is made up that cannot meet another.\nconst saved = execution.id === undefined || execution.id === null ? \"\" : String(execution.id);\nconst executionId = saved !== \"\" ? saved : \"unsaved:\" + (workflow.id || \"unknown\") + \":\" + Date.now();\nconst name = scrub(workflow.name) || \"unknown workflow\";\nconst node = scrub(execution.lastNodeExecuted || (trigger.node && trigger.node.name));\nconst message = scrub((execution.error && execution.error.message) || trigger.message) || \"no message\";\n\nconst report = { executionId, workflow: name };\nif (node !== \"\") report.node = node;\nreport.message = message;\n\nconst body = JSON.stringify(report);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst lines = [\"Workflow: \" + name];\nif (node !== \"\") lines.push(\"Node: \" + node);\nlines.push(\"Message: \" + message, \"Execution: \" + executionId);\n\nreturn {\n  json: {\n    body,\n    timestamp,\n    canonical: timestamp + \"\\nPOST\\n/automation/failures\\n\" + body,\n    operator: {\n      from: FROM,\n      to: OPERATOR,\n      subject: \"LendLoop automation error in \" + one(name),\n      text: lines.join(\"\\n\"),\n      idempotencyKey: \"failure:\" + executionId,\n    },\n  },\n};"
+      },
+      "id": "2961e5db-09b5-4e62-8b87-25afd4135e2f",
+      "name": "Build failure report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.canonical }}",
+        "dataPropertyName": "signature",
+        "encoding": "hex"
+      },
+      "id": "3e0a1b66-7627-4e64-80ed-14b9af88a15f",
+      "name": "Sign failure report",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        440,
+        200
+      ],
+      "credentials": {
+        "crypto": {
+          "id": "lendloopOutSig01",
+          "name": "LendLoop outbound signing"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "__LENDLOOP_API_URL__/automation/failures",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ 'v1=' + $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "ed7b86cd-625b-44b4-8ea2-21d72158b7b9",
+      "name": "Report failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        660,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.resend.com/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $('Build failure report').first().json.operator.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ from: $('Build failure report').first().json.operator.from, to: [$('Build failure report').first().json.operator.to], subject: $('Build failure report').first().json.operator.subject, text: $('Build failure report').first().json.operator.text }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "2080da2f-8646-4696-8100-486acd57e2d2",
+      "name": "Email operator",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        880,
+        200
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "lendloopResend01",
+          "name": "Resend API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build failure report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build failure report": {
+      "main": [
+        [
+          {
+            "node": "Sign failure report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign failure report": {
+      "main": [
+        [
+          {
+            "node": "Report failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report failure": {
+      "main": [
+        [
+          {
+            "node": "Email operator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  }
+}
