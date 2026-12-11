@@ -24,8 +24,10 @@ function AdminTabs() {
       </div>
       <Tabs defaultValue="listings" className="gap-4">
         {/* The five tabs need about 340 px, and a phone gives them about 328. In a strip of their
-            own they scroll sideways when there is not room, and do not run off the page. */}
-        <div className="max-w-full overflow-x-auto">
+            own they scroll sideways when there is not room, and do not run off the page.
+            Overflow in one direction makes the other one scroll too, so a tab's 1-2 px underline
+            would show a tiny vertical scrollbar: it is switched off. */}
+        <div className="max-w-full overflow-x-auto overflow-y-hidden">
           <TabsList>
             <TabsTrigger value="listings">Listings</TabsTrigger>
             <TabsTrigger value="loans">Loans</TabsTrigger>

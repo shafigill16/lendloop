@@ -861,6 +861,15 @@ describe("the admin page for an admin", () => {
     );
   });
 
+  // Setting overflow-x makes overflow-y scroll as well, and a tab's underline sticks out 1-2 px:
+  // without this the strip showed a tiny vertical scrollbar next to the tabs (seen in the browser).
+  test("keeps the tabs strip from showing a vertical scrollbar", () => {
+    const { html } = render(<AdminPage />);
+    expect(html).toMatch(
+      /<div class="[^"]*\boverflow-x-auto\b[^"]*\boverflow-y-hidden\b[^"]*"><div[^>]*role="tablist"/,
+    );
+  });
+
   // Only the open tab is mounted, so the others do not ask the server for anything yet.
   test("asks only for what the open tab shows", () => {
     render(<AdminPage />);
