@@ -53,12 +53,12 @@ export async function GET(request: NextRequest): Promise<Response> {
       env,
       now: new Date(now),
     });
-    const userId = env.userId?.trim();
-    if (result !== "ok" || !userId) return refuse();
+    // env is already trimmed (readReviewerEnv), and an ok result means the user id is there.
+    if (result !== "ok" || !env.userId) return refuse();
 
     const client = await clerkClient();
     const { token } = await client.signInTokens.createSignInToken({
-      userId,
+      userId: env.userId,
       expiresInSeconds: TOKEN_SECONDS,
     });
     if (!token) throw new Error("no token");

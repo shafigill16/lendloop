@@ -221,6 +221,28 @@ describe("readReviewerEnv", () => {
     });
   });
 
+  // The route uses the user id as it comes back from here, so it must already be clean.
+  test("hands each one back without the spaces and line breaks around it", () => {
+    expect(
+      readReviewerEnv({
+        REVIEWER_LINK_CODE: `  ${CODE}\n`,
+        REVIEWER_LINK_EXPIRES: ` ${ENDS}\r\n`,
+        REVIEWER_USER_ID: "\tuser_demo ",
+      }),
+    ).toEqual({ code: CODE, expires: ENDS, userId: "user_demo" });
+  });
+
+  test("counts one that is only spaces as not set", () => {
+    const strict = readReviewerEnv({
+      REVIEWER_LINK_CODE: "   ",
+      REVIEWER_LINK_EXPIRES: "\n",
+      REVIEWER_USER_ID: "",
+    });
+    expect(strict.code).toBeUndefined();
+    expect(strict.expires).toBeUndefined();
+    expect(strict.userId).toBeUndefined();
+  });
+
   test("reads process.env when it is not given anything", () => {
     vi.stubEnv("REVIEWER_LINK_CODE", "from-the-process");
     try {

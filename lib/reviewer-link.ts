@@ -81,13 +81,15 @@ export function checkReviewerRequest(input: {
   return matches ? "ok" : "wrong";
 }
 
-// The three variables, as the process holds them right now.
+// The three variables, as the process holds them right now, without the spaces and line breaks
+// around them (one that is only spaces is not set). The route uses what this hands back as it is.
 export function readReviewerEnv(
   source: Record<string, string | undefined> = process.env,
 ): ReviewerEnv {
+  const read = (name: string): string | undefined => clean(source[name]) || undefined;
   return {
-    code: source.REVIEWER_LINK_CODE,
-    expires: source.REVIEWER_LINK_EXPIRES,
-    userId: source.REVIEWER_USER_ID,
+    code: read("REVIEWER_LINK_CODE"),
+    expires: read("REVIEWER_LINK_EXPIRES"),
+    userId: read("REVIEWER_USER_ID"),
   };
 }
