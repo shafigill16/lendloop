@@ -179,6 +179,13 @@ describe("cspFromEnv", () => {
     expect(connect).not.toContain("sentry.io/2");
   });
 
+  it("keeps the scheme and port of a DSN that is not https", () => {
+    const { value } = cspFromEnv({ ...full, NEXT_PUBLIC_SENTRY_DSN: "http://publickey@sentry.example:9000/1" });
+    const connect = directive(value, "connect-src");
+    expect(connect).toContain("http://sentry.example:9000");
+    expect(connect).not.toContain("https://sentry.example:9000");
+  });
+
   it("adds no Sentry host when the DSN is unset or malformed", () => {
     for (const dsn of [undefined, "", "not a dsn"]) {
       const connect = directive(cspFromEnv({ ...full, NEXT_PUBLIC_SENTRY_DSN: dsn }).value, "connect-src");

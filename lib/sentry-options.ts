@@ -42,18 +42,3 @@ export const sentryOptions = {
   beforeSend: (event: ErrorEvent): ErrorEvent => scrubEvent(event),
   beforeSendTransaction: (event: TransactionEvent): TransactionEvent => scrubEvent(event),
 };
-
-// The host events are posted to, taken from the DSN ("https://<key>@o123.ingest.sentry.io/456" gives
-// "o123.ingest.sentry.io"), for the content security policy's connect-src. Undefined for an unset
-// or malformed DSN, so no host is added.
-export function sentryIngestHost(dsn: string | undefined): string | undefined {
-  const trimmed = dsn?.trim();
-  if (!trimmed) return undefined;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
-    return url.host || undefined;
-  } catch {
-    return undefined;
-  }
-}

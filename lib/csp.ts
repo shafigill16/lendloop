@@ -5,7 +5,7 @@
 // blob: workers, inline styles). Scripts keep 'unsafe-inline' because Next.js writes inline
 // scripts and this policy does not use nonces; 'unsafe-eval' is only ever added for `next dev`.
 
-import { sentryIngestHost } from "./sentry-options";
+import { sentryIngestOrigin } from "./sentry-dsn";
 
 export type CspOptions = {
   /** Clerk Frontend API: a URL or a bare host, e.g. https://clerk.lendloop.shafigill.com */
@@ -109,7 +109,7 @@ export function cspFromEnv(env: Record<string, string | undefined>): { key: stri
     clerkFrontendApi: clerk ?? LOCAL_CLERK_FRONTEND_API,
     clerkAccountsHost: env.CLERK_ACCOUNTS_URL,
     convexUrl: convex ?? LOCAL_CONVEX_URL,
-    sentryIngest: sentryIngestHost(env.NEXT_PUBLIC_SENTRY_DSN),
+    sentryIngest: sentryIngestOrigin(env.NEXT_PUBLIC_SENTRY_DSN),
     reportOnly: !complete || env.CSP_REPORT_ONLY === "true",
     development: env.NODE_ENV === "development",
   });

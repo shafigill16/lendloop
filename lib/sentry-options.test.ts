@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sentryIngestHost, sentryOptions } from "./sentry-options";
+import { sentryOptions } from "./sentry-options";
 
 describe("sentryOptions", () => {
   it("switches user information off", () => {
@@ -63,30 +63,5 @@ describe("sentryOptions", () => {
   it("has no DSN when NEXT_PUBLIC_SENTRY_DSN is unset (local and CI), so init is skipped", () => {
     expect(process.env.NEXT_PUBLIC_SENTRY_DSN).toBeUndefined();
     expect(sentryOptions.dsn).toBeUndefined();
-  });
-});
-
-describe("sentryIngestHost", () => {
-  it("is the host of the DSN", () => {
-    expect(sentryIngestHost("https://publickey@o123.ingest.sentry.io/456")).toBe(
-      "o123.ingest.sentry.io",
-    );
-    expect(sentryIngestHost("https://publickey@o123.ingest.de.sentry.io/456")).toBe(
-      "o123.ingest.de.sentry.io",
-    );
-  });
-
-  it("keeps a port", () => {
-    expect(sentryIngestHost("http://publickey@sentry.example:9000/1")).toBe("sentry.example:9000");
-  });
-
-  it("is undefined when unset, empty or malformed", () => {
-    expect(sentryIngestHost(undefined)).toBeUndefined();
-    expect(sentryIngestHost("")).toBeUndefined();
-    expect(sentryIngestHost("   ")).toBeUndefined();
-    expect(sentryIngestHost("not a dsn")).toBeUndefined();
-    expect(sentryIngestHost("o123.ingest.sentry.io")).toBeUndefined();
-    expect(sentryIngestHost("ftp://publickey@o123.ingest.sentry.io/1")).toBeUndefined();
-    expect(sentryIngestHost("https://")).toBeUndefined();
   });
 });
