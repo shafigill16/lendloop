@@ -163,14 +163,27 @@ describe("cspFromEnv", () => {
     expect(csp.value).not.toContain("not a url");
   });
 
-  it("passes the optional accounts and Sentry hosts through", () => {
+  it("passes the optional accounts host through", () => {
+    const { value } = cspFromEnv({ ...full, CLERK_ACCOUNTS_URL: "https://accounts.lendloop.example" });
+    expect(directive(value, "frame-src")).toContain("https://accounts.lendloop.example");
+  });
+
+  it("allows the Sentry ingest host taken from the DSN, and only that host", () => {
     const { value } = cspFromEnv({
       ...full,
-      CLERK_ACCOUNTS_URL: "https://accounts.lendloop.example",
-      SENTRY_INGEST_HOST: "https://o1.ingest.sentry.io",
+      NEXT_PUBLIC_SENTRY_DSN: "https://publickey@o1.ingest.sentry.io/2",
     });
-    expect(directive(value, "frame-src")).toContain("https://accounts.lendloop.example");
-    expect(directive(value, "connect-src")).toContain("https://o1.ingest.sentry.io");
+    const connect = directive(value, "connect-src");
+    expect(connect).toContain("https://o1.ingest.sentry.io");
+    expect(connect).not.toContain("publickey");
+    expect(connect).not.toContain("sentry.io/2");
+  });
+
+  it("adds no Sentry host when the DSN is unset or malformed", () => {
+    for (const dsn of [undefined, "", "not a dsn"]) {
+      const connect = directive(cspFromEnv({ ...full, NEXT_PUBLIC_SENTRY_DSN: dsn }).value, "connect-src");
+      expect(connect).not.toContain("sentry");
+    }
   });
 });
 

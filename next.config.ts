@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { withSentryConfig } from "@sentry/nextjs/config";
 import { cspFromEnv } from "./lib/csp";
 
 // The content security policy is read from the environment each time the config loads. It is sent
@@ -38,4 +39,18 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+// Source maps go to Sentry only when SENTRY_AUTH_TOKEN is set (a Vercel variable, never a file), so
+// local builds and CI upload nothing. The organisation and project come from SENTRY_ORG and
+// SENTRY_PROJECT. No tunnel route: browser reports go straight to Sentry's ingest host, which the
+// content security policy allows (lib/csp.ts, taken from NEXT_PUBLIC_SENTRY_DSN).
+const authToken = process.env.SENTRY_AUTH_TOKEN || undefined;
+
+export default withSentryConfig(nextConfig, {
+  org: process.env.SENTRY_ORG,
+  project: process.env.SENTRY_PROJECT,
+  authToken,
+  sourcemaps: { upload: authToken !== undefined },
+  // The build plugin's own usage reports to Sentry are off too.
+  telemetry: false,
+  silent: !process.env.CI,
+});
