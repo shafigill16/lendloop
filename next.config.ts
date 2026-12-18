@@ -35,7 +35,29 @@ const nextConfig: NextConfig = {
     },
   },
   async headers() {
-    return [{ source: "/:path*", headers: securityHeaders }];
+    return [
+      { source: "/:path*", headers: securityHeaders },
+      // Where more than one rule sets a header, the LAST rule that matches wins, so the two below
+      // come after the global one on purpose (lib/next-config-headers.test.ts pins this). They are
+      // here, not only on the route's own response, because Next puts these headers on the
+      // response first and adds a header from a route's Response only if the response has none of
+      // that name yet: the global Referrer-Policy would otherwise beat the route's.
+      //
+      // The private reviewer link answers with a redirect that carries a sign-in token.
+      {
+        source: "/api/reviewer",
+        headers: [{ key: "Referrer-Policy", value: "no-referrer" }],
+      },
+      // The page that receives that token in its address: it sends no Referer, and nothing of it
+      // is stored.
+      {
+        source: "/reviewer/accept",
+        headers: [
+          { key: "Referrer-Policy", value: "no-referrer" },
+          { key: "Cache-Control", value: "no-store" },
+        ],
+      },
+    ];
   },
 };
 
