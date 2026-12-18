@@ -729,6 +729,63 @@ test("a sent reminder takes the loan off the list for today, and a failed one do
   });
 });
 
+// Reminders stop after 14 days: a loan is due one only while it is 1 to 14 days past its last day.
+test("a loan that ended 1 or 14 days ago is due, and one that ended 15 days ago, or today, is not", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loan = (endDate: string) =>
+    addLoan(t, { toolId, ownerId: ada, borrowerId: bob }, { endDate });
+  const oneDay = await loan("2026-12-09");
+  const fourteenDays = await loan("2026-11-26");
+  await loan("2026-11-25");
+  await loan("2026-10-01");
+  await loan(TODAY);
+
+  const answer = await call(t, OVERDUE);
+
+  expect(new Set(listed(answer))).toEqual(new Set([oneDay, fourteenDays]));
+  expect(
+    new Map(reminders(answer).map((r) => [r.loanId, r.daysOverdue])),
+  ).toEqual(
+    new Map([
+      [oneDay, 1],
+      [fourteenDays, 14],
+    ]),
+  );
+  // A loan past the cap is left out, not held back for the day's limit.
+  expect((answer.body as DueReminders).heldBackForLimit).toBe(0);
+});
+
+test("the 14 days are counted in UTC: a loan is due on day 14 and not at midnight UTC after it", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loanId = await addLoan(
+    t,
+    { toolId, ownerId: ada, borrowerId: bob },
+    { endDate: TODAY },
+  );
+
+  vi.setSystemTime(new Date("2026-12-24T23:59:59Z"));
+  expect(listed(await call(t, OVERDUE))).toEqual([loanId]);
+
+  vi.setSystemTime(new Date("2026-12-25T00:00:00Z"));
+  expect(listed(await call(t, OVERDUE))).toEqual([]);
+});
+
+test("loans past the cap do not use up the day's limit or count as held back", async () => {
+  const { t, ada, bob, toolId } = await board();
+  const loan = (endDate: string) =>
+    addLoan(t, { toolId, ownerId: ada, borrowerId: bob }, { endDate });
+  // The oldest loans would lead the order, so if the cap came after the limit they would take
+  // the room.
+  for (let i = 0; i < EMAIL_DAILY_CAP; i++) await loan("2026-10-01");
+  const recent = await loan(YESTERDAY);
+  await setEmailsSent(t, TODAY, EMAIL_DAILY_CAP - 1);
+
+  const answer = await call(t, OVERDUE);
+
+  expect(listed(answer)).toEqual([recent]);
+  expect((answer.body as DueReminders).heldBackForLimit).toBe(0);
+});
+
 // Four loans, in the order they were made. Most overdue first, and the loan made first among
 // loans that ended on the same day: that is the order the day's limit trims from the end of.
 async function fourLateLoans() {
@@ -858,9 +915,10 @@ test("counts the whole days since the last day of the loan", async () => {
   const expected = new Map([
     [await loan(YESTERDAY), 1],
     [await loan("2026-12-05"), 5],
-    // Across a month end, and across a year.
+    // Across a month end. A loan older than the 14 days reminders go on for is not listed, so the
+    // count across a year is checked on daysBetween itself.
     [await loan("2026-11-30"), 10],
-    [await loan("2025-12-09"), 366],
+    [await loan("2026-11-26"), 14],
   ]);
 
   const answer = await call(t, OVERDUE);

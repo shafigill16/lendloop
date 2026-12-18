@@ -358,10 +358,42 @@ test("entries are newest first, whatever order they come in", () => {
   ];
   expect(texts(entries([request, approval], [result, reminder]))).toEqual(expected);
   expect(texts(entries([approval, request], [reminder, result]))).toEqual(expected);
-  // A row is dated by when it was queued, and a reminder by when its result came in.
+  // An email whose result is in is dated by the result (1_005), a reminder by its result too, and
+  // a row with no result by when it was queued.
   expect(entries([request, approval], [result, reminder]).map((entry) => entry.at)).toEqual([
-    3_000, 2_000, 1_000,
+    3_000, 2_000, 1_005,
   ]);
+});
+
+// ---- when an email is dated -------------------------------------------------------------
+
+test("a sent email is dated by when n8n reported it, not by when it was queued", () => {
+  const row = aRow({ status: "delivered", attempts: 1, _creationTime: 1_000 });
+  const result = { ...resultFor(row, "sent"), _creationTime: 90_000 };
+
+  expect(entries([row], [result]).map((entry) => entry.at)).toEqual([90_000]);
+});
+
+test("an email that could not be sent is dated by its result too", () => {
+  const row = aRow({ status: "delivered", attempts: 1, _creationTime: 1_000 });
+  const result = { ...resultFor(row, "failed"), _creationTime: 70_000 };
+
+  const [entry] = entries([row], [result]);
+  expect(entry.tone).toBe("problem");
+  expect(entry.at).toBe(70_000);
+});
+
+test("with no result yet an email is dated by when it was queued", () => {
+  const row = aRow({ status: "delivered", attempts: 1, _creationTime: 1_000 });
+
+  expect(entries([row]).map((entry) => entry.at)).toEqual([1_000]);
+});
+
+test("a row that is waiting again keeps its queue time, whatever an earlier try reported", () => {
+  const row = aRow({ status: "pending", attempts: 1, _creationTime: 1_000 });
+  const stale = { ...resultFor(row, "sent"), _creationTime: 90_000 };
+
+  expect(entries([row], [stale]).map((entry) => entry.at)).toEqual([1_000]);
 });
 
 // ---- nothing private --------------------------------------------------------------------

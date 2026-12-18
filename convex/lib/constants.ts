@@ -66,6 +66,10 @@ export type LoanEventType = (typeof LOAN_EVENT_TYPES)[number];
 // seconds, so a quarter of an hour with no word means it was most likely lost.
 export const AWAITING_REPORT_MS = 15 * 60_000;
 
+// Overdue reminders stop after this many days past a loan's last day: a loan is due a reminder only
+// while it is 1 to this many days overdue (UTC days).
+export const REMINDER_MAX_DAYS = 14;
+
 export const LIMITS = {
   toolNameMin: 2,
   toolNameMax: 60,

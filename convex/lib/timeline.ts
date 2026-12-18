@@ -10,7 +10,8 @@ import { MAX_ATTEMPTS, notificationKey } from "./notify";
 export type TimelineEntry = {
   // Different for every entry in a list, for a screen to hang on to.
   key: string;
-  // When an email was queued, and for a reminder when its result came in, in milliseconds.
+  // When an email went out, in milliseconds: when n8n reported how it went (sent or failed), and
+  // while there is no result yet, when it was queued. For a reminder, when its result came in.
   at: number;
   // All went well, it is on its way, it did not reach the person, or it was left unsent on purpose.
   tone: "done" | "waiting" | "problem" | "muted";
@@ -59,9 +60,13 @@ function rowEntry(
   name: string,
 ): TimelineEntry {
   const email = EMAIL_LABELS[row.type];
-  const entry = (tone: TimelineEntry["tone"], text: string): TimelineEntry => ({
+  const entry = (
+    tone: TimelineEntry["tone"],
+    text: string,
+    at: number = row._creationTime,
+  ): TimelineEntry => ({
     key: `outbox:${row._id}`,
-    at: row._creationTime,
+    at,
     tone,
     text,
   });
@@ -80,9 +85,14 @@ function rowEntry(
       if (result === undefined) {
         return entry("waiting", `${email} to ${name} handed to the automation`);
       }
+      // Dated by when n8n reported the result, not by when the email was queued.
       return result.outcome === "sent"
-        ? entry("done", `${email} sent to ${name}`)
-        : entry("problem", `${email} to ${name} couldn't be sent`);
+        ? entry("done", `${email} sent to ${name}`, result._creationTime)
+        : entry(
+            "problem",
+            `${email} to ${name} couldn't be sent`,
+            result._creationTime,
+          );
     case "failed":
       return entry(
         "problem",

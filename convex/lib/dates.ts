@@ -38,6 +38,12 @@ export function addDays(d: DateOnly, n: number): DateOnly {
   return fromUtcMs(toUtcMs(d) + n * DAY_MS);
 }
 
+// Whole days from `from` to `to`: positive when `to` is later, zero for the same day, negative when
+// `to` is earlier. Neither day is counted twice (see daysInclusive for that).
+export function daysBetween(from: DateOnly, to: DateOnly): number {
+  return (toUtcMs(to) - toUtcMs(from)) / DAY_MS;
+}
+
 // Both days count: the same day twice is 1. Zero or less when end is before start.
 export function daysInclusive(start: DateOnly, end: DateOnly): number {
   return (toUtcMs(end) - toUtcMs(start)) / DAY_MS + 1;

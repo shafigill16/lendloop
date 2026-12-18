@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import {
   addDays,
   checkRequestRange,
+  daysBetween,
   daysInclusive,
   isDateOnly,
   rangesOverlap,
@@ -81,6 +82,33 @@ describe("addDays", () => {
     expect(addDays("2026-03-28", 1)).toBe("2026-03-29");
     expect(addDays("2026-03-29", 1)).toBe("2026-03-30");
     expect(addDays("2026-10-25", 1)).toBe("2026-10-26");
+  });
+});
+
+describe("daysBetween", () => {
+  test("is zero for the same day and positive when the second day is later", () => {
+    expect(daysBetween("2026-12-10", "2026-12-10")).toBe(0);
+    expect(daysBetween("2026-12-10", "2026-12-11")).toBe(1);
+    expect(daysBetween("2026-12-10", "2026-12-24")).toBe(14);
+  });
+
+  test("is negative when the second day is earlier", () => {
+    expect(daysBetween("2026-12-11", "2026-12-10")).toBe(-1);
+  });
+
+  test("crosses a month end and a year end", () => {
+    expect(daysBetween("2026-11-30", "2026-12-01")).toBe(1);
+    expect(daysBetween("2026-12-25", "2027-01-08")).toBe(14);
+  });
+
+  test("counts a leap day", () => {
+    expect(daysBetween("2028-02-28", "2028-03-01")).toBe(2);
+    expect(daysBetween("2026-02-28", "2026-03-01")).toBe(1);
+  });
+
+  test("is not thrown off by daylight-saving changes", () => {
+    expect(daysBetween("2026-03-28", "2026-03-30")).toBe(2);
+    expect(daysBetween("2026-10-24", "2026-10-26")).toBe(2);
   });
 });
 

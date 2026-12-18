@@ -9,7 +9,8 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from "./_generated/server";
-import { daysInclusive, todayUtc } from "./lib/dates";
+import { REMINDER_MAX_DAYS } from "./lib/constants";
+import { daysBetween, todayUtc } from "./lib/dates";
 import {
   EMAIL_DAILY_CAP,
   automationConfigured,
@@ -74,7 +75,7 @@ function mostOverdueFirst(a: Doc<"loans">, b: Doc<"loans">): number {
 }
 
 // The reminders to send on `today`, a UTC day written YYYY-MM-DD: one for each loan that is
-// approved, not back and past its last day, whose borrower can be emailed and has not been sent
+// approved, not back and 1 to REMINDER_MAX_DAYS (14) days past its last day, whose borrower can be emailed and has not been sent
 // today's reminder. A reminder that failed is still due, so n8n can try it again. At most what is
 // left of today's emails are returned, and the rest are counted, not listed. While notifications
 // are paused nothing is due. Null when the address of the app is not set (or is not an http or https
@@ -96,7 +97,13 @@ export const dueReminders = internalQuery({
       .withIndex("by_status", (q) => q.eq("status", "approved"))
       .collect();
     const overdue = approved
-      .filter((loan) => loan.returnedAt === undefined && loan.endDate < today)
+      .filter((loan) => {
+        if (loan.returnedAt !== undefined) return false;
+        // Past its last day, and not for longer than the reminders go on. This comes before the
+        // day's email limit is counted, so a loan past the cap neither takes room nor is held back.
+        const days = daysBetween(loan.endDate, today);
+        return days >= 1 && days <= REMINDER_MAX_DAYS;
+      })
       .sort(mostOverdueFirst);
 
     const due: Array<{
@@ -137,7 +144,7 @@ export const dueReminders = internalQuery({
             toolName: tool?.name ?? "Removed listing",
             endDate: loan.endDate,
             // The day after the last day is the first day overdue.
-            daysOverdue: daysInclusive(loan.endDate, today) - 1,
+            daysOverdue: daysBetween(loan.endDate, today),
             recipient: { firstName, email },
             ownerFirstName: owner?.firstName ?? "Neighbour",
             link: `${base}/loans/${loan._id}`,
