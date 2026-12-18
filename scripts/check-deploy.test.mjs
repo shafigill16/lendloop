@@ -106,6 +106,16 @@ const CLEAN_CADDYFILE = `# the only public door of the host
 n8n.shafigill.com {
 	encode zstd gzip
 
+	header {
+		>Strict-Transport-Security max-age=86400
+		>X-Content-Type-Options nosniff
+		>Referrer-Policy no-referrer
+	}
+
+	request_body /webhook/* {
+		max_size 1MB
+	}
+
 	@webhook_test path /webhook-test /webhook-test/*
 	respond @webhook_test 404
 
@@ -456,6 +466,143 @@ describe("one problem for each rule", () => {
       test("no site block at all", () => {
         expect(check({ caddyfile: "# nothing here\n" }).join("\n")).toContain("n8n.shafigill.com");
       });
+    });
+  });
+
+  describe("the Caddyfile's proxy line, response headers and body cap", () => {
+    const HEADERS =
+      "\theader {\n\t\t>Strict-Transport-Security max-age=86400\n\t\t>X-Content-Type-Options nosniff\n\t\t>Referrer-Policy no-referrer\n\t}\n\n";
+    const BODY = "\trequest_body /webhook/* {\n\t\tmax_size 1MB\n\t}\n\n";
+    const PROXY = "\treverse_proxy n8n:5678\n";
+
+    describe("the site block ends with reverse_proxy n8n:5678", () => {
+      test("with no proxy line", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, PROXY, "") })).toEqual([expect.stringContaining("reverse_proxy n8n:5678")]);
+      });
+
+      test.each(["n8n:5679", "n8n:5678/x", "localhost:5678", "postgres:5432"])("pointing at %s", (upstream) => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "reverse_proxy n8n:5678", `reverse_proxy ${upstream}`);
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("reverse_proxy n8n:5678")]);
+      });
+
+      test("with a line after it", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, PROXY, `${PROXY}\trespond 200\n`);
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("reverse_proxy n8n:5678")]);
+      });
+
+      test("inside another block, where it is not a line of the site's own", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, PROXY, "\thandle {\n\t\treverse_proxy n8n:5678\n\t}\n");
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("reverse_proxy n8n:5678")]);
+      });
+    });
+
+    describe("response headers", () => {
+      test.each([
+        ["Strict-Transport-Security", "\t\t>Strict-Transport-Security max-age=86400\n"],
+        ["X-Content-Type-Options", "\t\t>X-Content-Type-Options nosniff\n"],
+        ["Referrer-Policy", "\t\t>Referrer-Policy no-referrer\n"],
+      ])("%s left out", (name, line) => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, line, "") })).toEqual([expect.stringContaining(name)]);
+      });
+
+      test.each([
+        ["max-age=31536000", "a year, which a browser remembers for a year"],
+        ["max-age=86401", "a second over the limit"],
+        ["max-age=0", "zero, which switches it off"],
+        ["max-age=86400; includeSubDomains", "includeSubDomains"],
+        ["max-age=86400; preload", "preload"],
+        ["includeSubDomains", "no max-age"],
+      ])("Strict-Transport-Security %s (%s)", (value) => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "max-age=86400", value);
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("Strict-Transport-Security")]);
+      });
+
+      test.each(["max-age=86400", "max-age=1", "max-age=3600;", '"max-age=86400"'])("Strict-Transport-Security %s is fine", (value) => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "max-age=86400", value) })).toEqual([]);
+      });
+
+      test("X-Content-Type-Options with another value than nosniff", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "nosniff", "sniff") })).toEqual([expect.stringContaining("X-Content-Type-Options")]);
+      });
+
+      test("Referrer-Policy with another value than no-referrer", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "no-referrer", "origin") })).toEqual([expect.stringContaining("Referrer-Policy")]);
+      });
+
+      test("a header that is deleted instead of set", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, ">X-Content-Type-Options nosniff", "-X-Content-Type-Options");
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("X-Content-Type-Options")]);
+      });
+
+      test("the headers written one to a line are fine too, and so are those without the defer prefix", () => {
+        const caddyfile = swap(
+          CLEAN_CADDYFILE,
+          HEADERS,
+          "\theader Strict-Transport-Security max-age=86400\n\theader >X-Content-Type-Options nosniff\n\theader {\n\t\tReferrer-Policy no-referrer\n\t}\n\n",
+        );
+        expect(check({ caddyfile })).toEqual([]);
+      });
+
+      test("with all three gone it is one line for each", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, HEADERS, "") })).toHaveLength(3);
+      });
+
+      test("a matcher in a header line is not read as a field", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, HEADERS, "");
+        expect(check({ caddyfile }).join("\n")).toContain("Strict-Transport-Security");
+        expect(check({ caddyfile }).join("\n")).not.toContain("Allow");
+      });
+    });
+
+    describe("the body cap on /webhook/*", () => {
+      test("left out", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, BODY, "") })).toEqual([expect.stringContaining("request_body")]);
+      });
+
+      test.each(["2MB", "16MB", "1GB", "1048577", "10MiB"])("max_size %s is over 1 MB", (size) => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "max_size 1MB", `max_size ${size}`);
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("request_body")]);
+      });
+
+      test.each(["1MB", "1MiB", "512KB", "100KB", "1000000", "64 KiB"])("max_size %s is fine", (size) => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "max_size 1MB", `max_size ${size}`) })).toEqual([]);
+      });
+
+      test("a request_body block with no max_size", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "\t\tmax_size 1MB\n", "") })).toEqual([expect.stringContaining("request_body")]);
+      });
+
+      test.each(["/other/*", "/webhook-test/*", "/healthz", "/webhook/x"])("a cap on %s only", (matcher) => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "request_body /webhook/* {", `request_body ${matcher} {`);
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("request_body")]);
+      });
+
+      test("a cap on every path (no matcher) covers /webhook/* too and is fine", () => {
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "request_body /webhook/* {", "request_body {") })).toEqual([]);
+        expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "request_body /webhook/* {", "request_body * {") })).toEqual([]);
+      });
+
+      test("a cap on a named matcher that holds /webhook/* is fine, on one that does not it is not", () => {
+        const named = swap(CLEAN_CADDYFILE, "request_body /webhook/* {", "request_body @webhook {").replace(
+          "\t@webhook_test path",
+          "\t@webhook path /webhook /webhook/*\n\t@webhook_test path",
+        );
+        expect(check({ caddyfile: named })).toEqual([]);
+        const wrong = swap(CLEAN_CADDYFILE, "request_body /webhook/* {", "request_body @other {").replace(
+          "\t@webhook_test path",
+          "\t@other path /other/*\n\t@webhook_test path",
+        );
+        expect(check({ caddyfile: wrong })).toEqual([expect.stringContaining("request_body")]);
+      });
+    });
+
+    test("the 404 and the 405 rules still hold with the new lines in the block", () => {
+      expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "respond @webhook_test 404", "respond @webhook_test 200") })).toEqual([
+        expect.stringContaining("/webhook-test"),
+      ]);
+      expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "\trespond @webhook_not_post 405\n", "") })).toEqual([
+        expect.stringContaining("/webhook/*"),
+      ]);
     });
   });
 

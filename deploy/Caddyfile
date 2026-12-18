@@ -1,8 +1,33 @@
 # The only public door of the n8n host. Caddy gets and renews the certificate for this name itself, and
 # answers port 80 with the certificate check and a redirect to https: it never serves a page there.
-# scripts/check-deploy.mjs pins every rule below.
+#
+# scripts/check-deploy.mjs pins, in this file:
+#   - the site: one block opened by exactly `n8n.shafigill.com {` (no scheme, no port, no list of addresses),
+#     no global option but email, and no bind, http_port, https_port, auto_https or servers line anywhere;
+#   - /webhook-test and /webhook-test/* refused with a 4xx for every method;
+#   - /webhook and /webhook/* answered with 405 to every method but POST;
+#   - the three response headers below, with a Strict-Transport-Security of at most one day;
+#   - a request body of at most 1 MB on /webhook/*;
+#   - `reverse_proxy n8n:5678` as the last line of the block.
+# It does not pin `encode` or the Allow header: they are courtesies, and changing them opens nothing.
 n8n.shafigill.com {
 	encode zstd gzip
+
+	# The > sets each field once, at the end, in place of any value that n8n sends too. HSTS is short on
+	# purpose: a browser remembers it for as long as it says, so a mistake is undone within a day. Raise it
+	# only after the live pass has shown that https works everywhere. No includeSubDomains and no preload:
+	# this is one host of a shared domain.
+	header {
+		>Strict-Transport-Security max-age=86400
+		>X-Content-Type-Options nosniff
+		>Referrer-Policy no-referrer
+	}
+
+	# What Convex sends is a few hundred bytes, and n8n's own limit is far larger. A body over the cap is
+	# refused with 413 before it reaches n8n.
+	request_body /webhook/* {
+		max_size 1MB
+	}
 
 	# n8n's test listeners are for the signed-in editor only: never reachable from outside.
 	@webhook_test path /webhook-test /webhook-test/*

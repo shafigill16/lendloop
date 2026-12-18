@@ -331,6 +331,42 @@ function matchersOf(code) {
   return matchers;
 }
 
+// The response header fields the site block sets for every request, from its lines: { field (lower case): value }.
+// Both forms are read: `header Field value` and a `header { Field value }` block, with the defer prefix > or none.
+// A header with a matcher (header @name Field value) is for some requests only and is not counted, and a
+// field that is deleted (-Field) is not set.
+function responseHeaders(lines) {
+  const fields = new Map();
+  const set = (text) => {
+    const match = text.match(/^[>+?]?([A-Za-z0-9-]+)\s+(.+)$/);
+    if (match) fields.set(match[1].toLowerCase(), unquote(match[2]));
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].depth !== 1) continue;
+    const one = lines[i].text.match(/^header\s+(?![@/*{-])(\S.*)$/);
+    if (one) {
+      set(one[1]);
+    } else if (/^header\s*\{$/.test(lines[i].text)) {
+      for (let j = i + 1; j < lines.length && lines[j].depth > 1; j += 1) if (lines[j].depth === 2) set(lines[j].text);
+    }
+  }
+  return fields;
+}
+
+// A size as Caddy reads it (go-humanize): 1MB is a million bytes, 1MiB is 1048576. NaN for what is not one.
+function sizeInBytes(text) {
+  const match = text.trim().match(/^(\d+(?:\.\d+)?)\s*([A-Za-z]*)$/);
+  const units = { "": 1, b: 1, kb: 1e3, mb: 1e6, gb: 1e9, kib: 1024, mib: 1024 ** 2, gib: 1024 ** 3 };
+  if (!match || !Object.hasOwn(units, match[2].toLowerCase())) return Number.NaN;
+  return Number(match[1]) * units[match[2].toLowerCase()];
+}
+
+// The most a webhook may carry, and the longest HSTS the site may set before the live pass has shown that https
+// works everywhere (a browser remembers it that long).
+const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024;
+const MAX_HSTS_SECONDS = 86400;
+const PROXY_LINE = "reverse_proxy n8n:5678";
+
 function checkCaddyfile(text, problems) {
   const add = (message) => problems.push(`Caddyfile: ${message}`);
   const code = withoutComments(text);
@@ -375,6 +411,45 @@ function checkCaddyfile(text, problems) {
   if (!onlyPost) {
     add("/webhook/* is not limited to POST: it needs a path matcher for /webhook/*, `not method POST`, and a respond 405 that uses it");
   }
+
+  // The rest is about the site block itself: the one that is for this host, or else the first.
+  const site = sites.find((block) => block.header.includes(HOSTNAME)) ?? sites[0];
+  if (site === undefined) return;
+
+  // Nothing proxies anywhere else, and nothing comes after it.
+  const last = site.lines.at(-1);
+  if (last?.depth !== 1 || last.text !== PROXY_LINE) {
+    add(`the site block must end with \`${PROXY_LINE}\`, the only upstream, written at the block's own level`);
+  }
+
+  // The response headers. HSTS is short-lived on purpose: browsers remember it for as long as it says, so a mistake
+  // is undone within a day. Neither includeSubDomains nor preload belongs on a host of a shared domain.
+  const fields = responseHeaders(site.lines);
+  const hsts = fields.get("strict-transport-security")?.match(/^max-age=(\d+);?$/);
+  if (!hsts || Number(hsts[1]) < 1 || Number(hsts[1]) > MAX_HSTS_SECONDS) {
+    add(`Strict-Transport-Security must be set to max-age=<1 to ${MAX_HSTS_SECONDS}> and nothing else: it is short on purpose, and is raised only after the live pass`);
+  }
+  if (fields.get("x-content-type-options")?.toLowerCase() !== "nosniff") add("X-Content-Type-Options nosniff is not set");
+  if (fields.get("referrer-policy")?.toLowerCase() !== "no-referrer") add("Referrer-Policy no-referrer is not set");
+
+  // A body cap that covers /webhook/*: on every path, on that path, or on a named matcher that holds it.
+  const coversWebhooks = (matcher) =>
+    matcher === undefined ||
+    matcher === "*" ||
+    matcher === "/webhook/*" ||
+    matcher === "/webhook*" ||
+    (matcher.startsWith("@") &&
+      matchers.some((one) => `@${one.name}` === matcher && one.paths.some((path) => path === "/webhook/*" || path === "/webhook*")));
+  const capped = site.lines.some((line, i) => {
+    const open = line.depth === 1 ? line.text.match(/^request_body(?:\s+(\S+))?\s*\{$/) : null;
+    if (!open || !coversWebhooks(open[1])) return false;
+    for (let j = i + 1; j < site.lines.length && site.lines[j].depth > 1; j += 1) {
+      const size = site.lines[j].depth === 2 ? site.lines[j].text.match(/^max_size\s+(.+)$/) : null;
+      if (size) return sizeInBytes(size[1]) <= MAX_WEBHOOK_BODY_BYTES;
+    }
+    return false;
+  });
+  if (!capped) add("/webhook/* has no request_body { max_size } of at most 1 MB: n8n would read a body of any size");
 }
 
 function checkProvision(text, problems) {
