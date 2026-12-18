@@ -127,6 +127,41 @@ describe("acceptReviewerToken", () => {
     expect(calls).toEqual(["ticket", "finalize", "recordUse", `router.replace ${ADMIN_PATH}`]);
   });
 
+  // The visitor who was signed in before may still be the one Convex answers for when the new
+  // session is made. The flow arms the gate just before it makes the session, so that earlier yes
+  // is not taken for the new visitor's.
+  describe("Convex's answer for whoever was signed in before", () => {
+    test("is not taken for the new visitor's: with no no in between, the flow waits and gives up", async () => {
+      const { deps, calls, gate } = harness({ hasSession: true, convexAnswersAfter: 0 });
+      gate.set(true); // the earlier session, which Convex has said yes to
+
+      let result: string | undefined;
+      void acceptReviewerToken(deps, TOKEN).then((value) => (result = value));
+      await vi.advanceTimersByTimeAsync(CONVEX_WAIT_MS);
+
+      expect(result).toBe("failed");
+      expect(calls).not.toContain("recordUse");
+    });
+
+    test("is let go of when Convex says no and then yes: the flow goes on", async () => {
+      const { deps, calls, gate } = harness({ hasSession: true, convexAnswersAfter: "never" });
+      gate.set(true); // the earlier session
+      // Convex lets the old session go, and takes the new one, a little after it is made.
+      vi.mocked(deps.signIn().finalize).mockImplementation(async ({ navigate }) => {
+        await navigate({ decorateUrl: (url) => url });
+        setTimeout(() => gate.set(false), 50);
+        setTimeout(() => gate.set(true), 100);
+        return { error: null };
+      });
+
+      const done = acceptReviewerToken(deps, TOKEN);
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(await done).toBe("done");
+      expect(calls).toContain("recordUse");
+    });
+  });
+
   describe("a session already on this browser", () => {
     test("is signed out first, before the ticket is tried", async () => {
       const { deps, calls } = harness({ hasSession: true });
