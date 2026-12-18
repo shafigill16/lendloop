@@ -70,7 +70,8 @@ export async function GET(request: NextRequest): Promise<Response> {
     console.info("reviewer link: a sign-in token was issued");
 
     // A relative address, so where it leads does not depend on what host the server believes it
-    // has. The token is the only thing in it.
+    // has. The token is the only thing in it. The Referrer-Policy is also set for this path in
+    // next.config.ts: Next keeps the config's global one over a header on a route's own Response.
     return new Response(null, {
       status: 307,
       headers: {
