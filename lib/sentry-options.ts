@@ -32,6 +32,11 @@ export const sentryOptions = {
     urlQueryParams: { deny: [...PERSON_TERMS, "code", "token"] },
     genAI: { inputs: false, outputs: false },
     databaseQueryData: false,
+    // Local variable values in stack frames could hold a reviewer code, a token or an address.
+    stackFrameVariables: false,
+    // Queue task arguments (a Kafka message key) and MCP request and response content.
+    queues: false,
+    mcp: { inputs: false, outputs: false },
     graphQL: { document: false, variables: false },
   },
   beforeSend: (event: ErrorEvent): ErrorEvent => scrubEvent(event),

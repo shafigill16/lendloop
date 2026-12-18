@@ -35,6 +35,13 @@ describe("sentryOptions", () => {
     expect(graphQL).toEqual({ document: false, variables: false });
   });
 
+  it("keeps stack-frame variables, queue arguments and MCP content out", () => {
+    const { stackFrameVariables, queues, mcp } = sentryOptions.dataCollection;
+    expect(stackFrameVariables).toBe(false);
+    expect(queues).toBe(false);
+    expect(mcp).toEqual({ inputs: false, outputs: false });
+  });
+
   it("samples at most a tenth of traces", () => {
     expect(sentryOptions.tracesSampleRate).toBeGreaterThan(0);
     expect(sentryOptions.tracesSampleRate).toBeLessThanOrEqual(0.1);
