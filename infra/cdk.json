@@ -1,0 +1,8 @@
+{
+  "app": "npx tsx bin/lendloop.ts",
+  "watch": {
+    "include": ["**"],
+    "exclude": ["README.md", "cdk*.json", "**/*.d.ts", "node_modules", "test", "cdk.out"]
+  },
+  "context": {}
+}

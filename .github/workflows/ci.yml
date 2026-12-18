@@ -36,6 +36,27 @@ jobs:
       # The committed n8n workflows hold no secret, no personal address and no pinned test data.
       - run: node scripts/check-n8n-exports.mjs
 
+  infra:
+    name: AWS stack tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: infra/package-lock.json
+      # No AWS credentials and no deploy: the tests build the template in memory.
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
+
   gitleaks:
     name: Secret scan
     runs-on: ubuntu-latest

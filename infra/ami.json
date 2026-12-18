@@ -1,0 +1,7 @@
+{
+  "region": "us-east-1",
+  "amiId": "ami-0b9649a2b81396507",
+  "architecture": "arm64",
+  "source": "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64",
+  "pinnedOn": "2026-12-18"
+}

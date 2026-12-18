@@ -1,0 +1,26 @@
+{
+  "name": "lendloop-infra",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AWS CDK stack for the n8n host (one small ARM instance).",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "vitest run",
+    "cdk": "cdk",
+    "pin-ami": "node bin/pin-ami.mjs"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "^2.279.0",
+    "constructs": "^10.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "aws-cdk": "^2.1151.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

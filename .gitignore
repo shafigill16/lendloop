@@ -20,6 +20,9 @@
 # production
 /build
 
+# the server bundle that the n8n host pulls (built by a script, never committed)
+/dist/
+
 # misc
 .DS_Store
 *.pem
