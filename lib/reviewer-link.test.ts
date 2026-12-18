@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   checkReviewerRequest,
+  isRealMoment,
   MAX_HORIZON_DAYS,
   readReviewerEnv,
   type ReviewerEnv,
@@ -294,6 +295,48 @@ describe("checkReviewerRequest", () => {
       expect(first[0].equals(first[1])).toBe(true);
       expect(third[0].equals(third[1])).toBe(false);
     });
+  });
+});
+
+// Whether what was typed is a moment that exists, decided here and not left to Date.parse, which
+// rolls 30 February on to 2 March and 24:00 on to the next day. Each rule is pinned on its own.
+describe("isRealMoment", () => {
+  test.each([
+    "2026-12-31T23:59:59Z",
+    "2026-12-31T23:59Z",
+    "2026-12-25T10:00:00.123456Z",
+    "2026-12-25T10:00:00+05:00",
+    "2026-12-25T10:00:00-11:30",
+    "2026-12-25T10:00:00+23:59",
+    "2026-01-31T00:00:00Z",
+    "2026-04-30T00:00:00Z",
+    "2026-02-28T00:00:00Z",
+    "2028-02-29T00:00:00Z", // a leap year
+    "2000-02-29T00:00:00Z", // every 400th year is one
+  ])("accepts %s", (text) => {
+    expect(isRealMoment(text)).toBe(true);
+  });
+
+  test.each([
+    ["a month of 0", "2026-00-10T00:00:00Z"],
+    ["a month of 13", "2026-13-10T00:00:00Z"],
+    ["a day of 0", "2026-12-00T00:00:00Z"],
+    ["a day of 32", "2026-12-32T00:00:00Z"],
+    ["31 April", "2026-04-31T00:00:00Z"],
+    ["30 February", "2026-02-30T00:00:00Z"],
+    ["29 February of a year that is not a leap year", "2026-02-29T00:00:00Z"],
+    ["29 February of a century that is not a leap year", "2100-02-29T00:00:00Z"],
+    ["an hour of 24", "2026-12-25T24:00:00Z"],
+    ["a minute of 60", "2026-12-25T23:60:00Z"],
+    ["a second of 60", "2026-12-25T23:59:60Z"],
+    ["a zone of 24 hours", "2026-12-25T10:00:00+24:00"],
+    ["a zone of 60 minutes", "2026-12-25T10:00:00+05:60"],
+    ["a date with no time", "2026-12-25"],
+    ["a time with no zone", "2026-12-25T10:00:00"],
+    ["words", "tomorrow"],
+    ["nothing", ""],
+  ])("refuses %s", (_what, text) => {
+    expect(isRealMoment(text)).toBe(false);
   });
 });
 

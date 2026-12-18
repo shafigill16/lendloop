@@ -53,11 +53,14 @@ const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 const isLeapYear = (year: number) =>
   (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
 
-// Whether what was typed is a moment that exists. Date.parse reads 2026-02-30 as 2 March and
-// 24:00 as the next day's 00:00, so a typo would end the link on a day nobody typed; here a day
-// has to be in its month (29 February only in a leap year), the time has to be 00:00:00 to
-// 23:59:59, and a zone has to be at most 23:59 from UTC.
-function isRealMoment(typed: RegExpExecArray): boolean {
+// Whether `text` is an ISO 8601 date and time with a zone that names a moment that exists. This is
+// decided here and not left to Date.parse, which reads 2026-02-30 as 2 March and 24:00 as the next
+// day's 00:00, so a typo would end the link on a day nobody typed. A day has to be in its month
+// (29 February only in a leap year), the time has to be 00:00:00 to 23:59:59, and a zone has to be
+// at most 23:59 from UTC.
+export function isRealMoment(text: string): boolean {
+  const typed = END_FORMAT.exec(text);
+  if (typed === null) return false;
   const [year, month, day, hour, minute, second, zoneHour, zoneMinute] = typed
     .slice(1)
     .map((part) => (part === undefined ? 0 : Number(part)));
@@ -77,8 +80,7 @@ function isRealMoment(typed: RegExpExecArray): boolean {
 // The end date in milliseconds, or null when it is missing, cannot be read or is not a real moment.
 function endOf(expires: string | undefined): number | null {
   const text = clean(expires);
-  const typed = END_FORMAT.exec(text);
-  if (typed === null || !isRealMoment(typed)) return null;
+  if (!isRealMoment(text)) return null;
   const at = Date.parse(text);
   return Number.isNaN(at) ? null : at;
 }
