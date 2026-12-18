@@ -1,8 +1,10 @@
 # n8n for LendLoop on its one small instance: Caddy in front, n8n, its task runner and Postgres.
 # provision.sh starts it from /opt/lendloop, after it has written /opt/lendloop/.env from Parameter Store.
 #
-# Values reach the containers by ${VAR} substitution from that .env, never through env_file: the signing
-# secrets and the operator's address are only for provision.sh, and never enter a container's environment.
+# Values reach the containers by ${VAR} substitution from that .env, never through env_file. provision.sh writes
+# into it only the variables this file reads (scripts/check-deploy.mjs computes the set and compares it with
+# the script's ENV_NAMES). The signing secrets, the operator's address, the sender and the API address are only
+# for provision.sh: it keeps them in memory, so they are on no disk and in no container's environment.
 #
 # Everything that must outlive the instance (the database, n8n's own folder, Caddy's certificates) is a bind
 # mount under /var/lib/lendloop, the separate data volume. A replaced instance mounts the same volume and

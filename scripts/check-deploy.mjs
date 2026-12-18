@@ -550,6 +550,34 @@ function checkProvision(text, problems) {
   }
 }
 
+// The .env that provision.sh writes holds the variables that the compose file reads and no others, so that the
+// signing secrets, the operator's address, the sender and the API address (which only provision.sh needs) are
+// never on the disk. The set is computed from the compose file, and the script lists it in ENV_NAMES: this is
+// what keeps the two from drifting apart. The names that must not reach a container are another rule.
+function checkEnvNames(composeText, provisionText, problems) {
+  const code = provisionText
+    .replaceAll("\r", "")
+    .split("\n")
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n");
+  const listed = code.match(/^ENV_NAMES="([^"]*)"\s*$/m)?.[1].split(/\s+/).filter(Boolean);
+  const read = new Set(
+    [...withoutComments(composeText).matchAll(/\$\{([A-Z][A-Z0-9_]*)/g)]
+      .map((match) => match[1])
+      .filter((name) => !NOT_FOR_CONTAINERS.includes(name)),
+  );
+  if (listed === undefined) {
+    problems.push('provision.sh: has no ENV_NAMES="..." line: it must list the variables that docker-compose.yml reads, which are all it writes into .env');
+    return;
+  }
+  const missing = [...read].filter((name) => !listed.includes(name));
+  const extra = listed.filter((name) => !read.has(name));
+  if (missing.length > 0 || extra.length > 0) {
+    const said = [missing.length > 0 ? `missing ${missing.join(", ")}` : "", extra.length > 0 ? `not read by the compose file: ${extra.join(", ")}` : ""];
+    problems.push(`provision.sh: ENV_NAMES must be exactly the variables docker-compose.yml reads (${said.filter(Boolean).join("; ")})`);
+  }
+}
+
 // The problems in a deploy folder, one line each; an empty list means it is fine. `referenceCompose` is
 // the compose file of the setup on this PC, whose image tags the deploy folder must use as well.
 export function checkDeploy(folder, { referenceCompose = DEFAULT_REFERENCE } = {}) {
@@ -567,6 +595,7 @@ export function checkDeploy(folder, { referenceCompose = DEFAULT_REFERENCE } = {
   } else {
     checkCompose(compose, readFileSync(referenceCompose, "utf8"), problems);
   }
+  if (compose !== null && provision !== null) checkEnvNames(compose, provision, problems);
   if (caddyfile === null) problems.push("Caddyfile: is missing");
   else checkCaddyfile(caddyfile, problems);
   if (provision === null) problems.push("provision.sh: is missing");

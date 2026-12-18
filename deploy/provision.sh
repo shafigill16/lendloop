@@ -14,6 +14,9 @@ APP=$R/opt/lendloop DATA=$R/var/lib/lendloop CTX=$R/etc/lendloop.env FSTAB=$R/et
 COMPOSE_VERSION=v5.8.1
 COMPOSE_SHA256=e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce
 NAMES="POSTGRES_PASSWORD N8N_ENCRYPTION_KEY N8N_RUNNERS_AUTH_TOKEN LENDLOOP_TO_N8N_SECRET N8N_TO_LENDLOOP_SECRET LENDLOOP_API_URL EMAIL_FROM OPERATOR_EMAIL"
+# Only these go into .env: they are the variables docker-compose.yml reads (check-deploy compares the two). The rest
+# stays in Parameter Store and in this script's memory, for the imports.
+ENV_NAMES="POSTGRES_PASSWORD N8N_ENCRYPTION_KEY N8N_RUNNERS_AUTH_TOKEN"
 STEP=start
 step() { STEP=$*; echo "lendloop: $STEP"; }
 trap 'echo "lendloop: failed during: $STEP" >&2' ERR
@@ -101,7 +104,7 @@ done
 for n in LENDLOOP_TO_N8N_SECRET N8N_TO_LENDLOOP_SECRET; do
   [[ ${P[$n]} =~ ^[0-9a-f]{64}$ ]] || { echo "parameter $n must be 64 lowercase hex characters" >&2; exit 1; }
 done
-(umask 077; for n in $NAMES; do printf "%s='%s'\n" "$n" "${P[$n]}"; done > "$APP/.env.new")
+(umask 077; for n in $ENV_NAMES; do printf "%s='%s'\n" "$n" "${P[$n]}"; done > "$APP/.env.new")
 mv -f "$APP/.env.new" "$APP/.env"
 
 step "containers"

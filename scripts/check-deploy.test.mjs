@@ -140,6 +140,7 @@ const CLEAN_PROVISION = `#!/bin/bash
 # Provisioning for the n8n host.
 set -Eeuo pipefail
 set +x
+ENV_NAMES="POSTGRES_PASSWORD N8N_ENCRYPTION_KEY N8N_RUNNERS_AUTH_TOKEN"
 PARAMETER_PATH=\${PARAMETER_PATH:-/lendloop/n8n/}
 case $PARAMETER_PATH in */) ;; *) echo "the path must end with a slash" >&2; exit 1;; esac
 aws ssm get-parameters-by-path --path "$PARAMETER_PATH" --with-decryption --query 'Parameters[].[Name,Value]' --output text
@@ -170,8 +171,13 @@ function deployFolder({ compose = CLEAN_COMPOSE, caddyfile = CLEAN_CADDYFILE, pr
 
 const check = (files) => checkDeploy(deployFolder(files), { referenceCompose: reference });
 
-// The first-boot script that goes with a compose file (for now one script fits every compose file here).
-const provisionFor = () => CLEAN_PROVISION;
+// The first-boot script that goes with a compose file: the clean one, whose ENV_NAMES line is the variables that this
+// compose file reads (those that must not reach a container are another rule).
+const provisionFor = (compose) => {
+  const used = [...compose.replace(/(^|\s)#.*$/gm, "").matchAll(/\$\{([A-Z][A-Z0-9_]*)/g)].map((match) => match[1]);
+  const names = [...new Set(used)].filter((name) => !["LENDLOOP_TO_N8N_SECRET", "N8N_TO_LENDLOOP_SECRET", "OPERATOR_EMAIL", "EMAIL_FROM"].includes(name));
+  return CLEAN_PROVISION.replace(/^ENV_NAMES=.*$/m, `ENV_NAMES="${names.join(" ")}"`);
+};
 
 // A copy of `text` with `from` replaced by `to`. Fails the test when `from` is not there, so a fixture that
 // changed shape cannot leave a test passing for nothing.
@@ -767,6 +773,75 @@ describe("one problem for each rule", () => {
       expect(check({ caddyfile: swap(CLEAN_CADDYFILE, "\trespond @webhook_not_post 405\n", "") })).toEqual([
         expect.stringContaining("/webhook/*"),
       ]);
+    });
+  });
+
+  describe(".env holds exactly the variables that the compose file reads", () => {
+    const LINE = 'ENV_NAMES="POSTGRES_PASSWORD N8N_ENCRYPTION_KEY N8N_RUNNERS_AUTH_TOKEN"';
+
+    test("the clean fixture has them", () => {
+      expect(CLEAN_PROVISION).toContain(LINE);
+      expect(check({})).toEqual([]);
+    });
+
+    test("in any order", () => {
+      const provision = swap(CLEAN_PROVISION, LINE, 'ENV_NAMES="N8N_RUNNERS_AUTH_TOKEN POSTGRES_PASSWORD N8N_ENCRYPTION_KEY"');
+      expect(check({ provision })).toEqual([]);
+    });
+
+    test.each(["LENDLOOP_TO_N8N_SECRET", "N8N_TO_LENDLOOP_SECRET", "OPERATOR_EMAIL", "EMAIL_FROM", "LENDLOOP_API_URL"])(
+      "%s in it, which nothing in a container reads",
+      (name) => {
+        const provision = swap(CLEAN_PROVISION, LINE, `ENV_NAMES="POSTGRES_PASSWORD N8N_ENCRYPTION_KEY N8N_RUNNERS_AUTH_TOKEN ${name}"`);
+        expect(check({ provision })).toEqual([expect.stringMatching(new RegExp(`ENV_NAMES.*${name}`))]);
+      },
+    );
+
+    test.each(["POSTGRES_PASSWORD", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN"])("%s left out, which the compose file needs", (name) => {
+      const kept = ["POSTGRES_PASSWORD", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN"].filter((one) => one !== name);
+      const provision = swap(CLEAN_PROVISION, LINE, `ENV_NAMES="${kept.join(" ")}"`);
+      expect(check({ provision })).toEqual([expect.stringMatching(new RegExp(`ENV_NAMES.*${name}`))]);
+    });
+
+    test("a variable that the compose file starts to read", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) =>
+        swap(text, "      N8N_RUNNERS_AUTH_TOKEN:", '      N8N_RUNNERS_EXTRA_TOKEN: "${N8N_RUNNERS_EXTRA_TOKEN:?missing}"\n      N8N_RUNNERS_AUTH_TOKEN:'),
+      );
+      expect(check({ compose })).toEqual([expect.stringMatching(/ENV_NAMES.*N8N_RUNNERS_EXTRA_TOKEN/)]);
+      const provision = swap(CLEAN_PROVISION, LINE, 'ENV_NAMES="POSTGRES_PASSWORD N8N_ENCRYPTION_KEY N8N_RUNNERS_AUTH_TOKEN N8N_RUNNERS_EXTRA_TOKEN"');
+      expect(check({ compose, provision })).toEqual([]);
+    });
+
+    test("a variable that the compose file reads with a default is one too", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) =>
+        swap(text, "      N8N_RUNNERS_AUTH_TOKEN:", '      N8N_RUNNERS_LEVEL: "${N8N_RUNNERS_LEVEL:-info}"\n      N8N_RUNNERS_AUTH_TOKEN:'),
+      );
+      expect(check({ compose })).toEqual([expect.stringMatching(/ENV_NAMES.*N8N_RUNNERS_LEVEL/)]);
+    });
+
+    test("a variable in a comment of the compose file is not read by it", () => {
+      const compose = swap(CLEAN_COMPOSE, "services:\n", "# the value of ${SOMETHING_ELSE} is not read here\nservices:\n");
+      expect(check({ compose })).toEqual([]);
+    });
+
+    test("no ENV_NAMES line at all", () => {
+      expect(check({ provision: swap(CLEAN_PROVISION, `${LINE}\n`, "") })).toEqual([expect.stringMatching(/ENV_NAMES/)]);
+    });
+
+    test("the line in a comment does not count", () => {
+      const provision = swap(CLEAN_PROVISION, `${LINE}\n`, `# ${LINE}\n`);
+      expect(check({ provision })).toEqual([expect.stringMatching(/ENV_NAMES/)]);
+    });
+
+    test("names only, never a value", () => {
+      const provision = swap(CLEAN_PROVISION, LINE, 'ENV_NAMES="POSTGRES_PASSWORD"');
+      const problems = check({ provision });
+      expect(problems).toHaveLength(1);
+      expect(problems[0]).toMatch(/N8N_ENCRYPTION_KEY/);
+    });
+
+    test("with no compose file there is nothing to compare, and no extra line", () => {
+      expect(check({ compose: null })).toEqual([expect.stringContaining("docker-compose.yml: ")]);
     });
   });
 

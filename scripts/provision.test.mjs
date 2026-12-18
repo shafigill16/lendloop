@@ -64,11 +64,19 @@ describe("deploy/provision.sh as text", () => {
     expect(ids).toEqual([WORKFLOW_IDS.errors, WORKFLOW_IDS.notify, WORKFLOW_IDS.remind]);
   });
 
-  test("every variable the compose file reads is one of the parameters", () => {
+  test(".env gets exactly the variables the compose file reads, which are all parameters, and no other", () => {
     const names = script().match(/^NAMES="([^"]*)"$/m)[1].split(/\s+/);
-    const used = [...readFileSync(COMPOSE, "utf8").replace(/(^|\s)#.*$/gm, "").matchAll(/\$\{([A-Z][A-Z0-9_]*)/g)].map((m) => m[1]);
-    expect(used.length).toBeGreaterThan(0);
-    for (const name of used) expect(names).toContain(name);
+    const written = script().match(/^ENV_NAMES="([^"]*)"$/m)?.[1].split(/\s+/);
+    const used = new Set(
+      [...readFileSync(COMPOSE, "utf8").replace(/(^|\s)#.*$/gm, "").matchAll(/\$\{([A-Z][A-Z0-9_]*)/g)].map((m) => m[1]),
+    );
+    expect(used.size).toBeGreaterThan(0);
+    expect([...written].sort()).toEqual([...used].sort());
+    for (const name of written) expect(names).toContain(name);
+    // The signing secrets, the operator's address, the sender and the API address are not among them.
+    for (const name of ["LENDLOOP_TO_N8N_SECRET", "N8N_TO_LENDLOOP_SECRET", "OPERATOR_EMAIL", "EMAIL_FROM", "LENDLOOP_API_URL"]) {
+      expect(written).not.toContain(name);
+    }
   });
 
   test("pins the Compose plugin by version and by checksum", () => {
@@ -318,8 +326,18 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       expect(run.has(`${APP}/provision.sh.new`)).toBe(false);
     });
 
-    test("writes /opt/lendloop/.env with all eight values and nothing else, private to root", () => {
-      expect(parseEnv(run.read(`${APP}/.env`))).toEqual(PARAMETERS);
+    test("writes /opt/lendloop/.env with the three variables the compose file reads and nothing else, private to root", () => {
+      const written = run.read(`${APP}/.env`);
+      expect(parseEnv(written)).toEqual({
+        POSTGRES_PASSWORD: PARAMETERS.POSTGRES_PASSWORD,
+        N8N_ENCRYPTION_KEY: PARAMETERS.N8N_ENCRYPTION_KEY,
+        N8N_RUNNERS_AUTH_TOKEN: PARAMETERS.N8N_RUNNERS_AUTH_TOKEN,
+      });
+      // What only provision.sh needs stays in Parameter Store and in its memory: none of it is on the disk.
+      for (const name of ["LENDLOOP_TO_N8N_SECRET", "N8N_TO_LENDLOOP_SECRET", "LENDLOOP_API_URL", "EMAIL_FROM", "OPERATOR_EMAIL"]) {
+        expect(written).not.toContain(name);
+        expect(written).not.toContain(PARAMETERS[name]);
+      }
       if (process.platform !== "win32") expect(statSync(path.join(run.rootDir, APP, ".env")).mode & 0o777).toBe(0o600);
       expect(run.has(`${APP}/.env.new`)).toBe(false);
     });
