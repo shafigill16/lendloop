@@ -111,11 +111,11 @@ describe("N8nHostStack, default mode", () => {
     template.resourceCountIs("AWS::EC2::InternetGateway", 1);
   });
 
-  it("gives the instance an Elastic IP and exports it and the instance id", () => {
+  it("gives the instance an Elastic IP and exports it, the instance id and the data volume id", () => {
     template.resourceCountIs("AWS::EC2::EIP", 1);
     template.resourceCountIs("AWS::EC2::EIPAssociation", 1);
     const outputs = template.toJSON().Outputs as Record<string, unknown>;
-    expect(Object.keys(outputs).sort()).toEqual(["ElasticIp", "InstanceId"]);
+    expect(Object.keys(outputs).sort()).toEqual(["DataVolumeId", "ElasticIp", "InstanceId"]);
   });
 
   it("opens only 80 and 443 to the world, and never 22", () => {
@@ -160,13 +160,13 @@ describe("N8nHostStack, default mode", () => {
     expect(policies).not.toContain("s3:PutObject");
   });
 
-  it("keeps seven daily snapshots of instances tagged Project=lendloop", () => {
+  it("keeps seven daily snapshots of the volumes tagged Backup=daily, not of the root volume", () => {
     template.resourceCountIs("AWS::DLM::LifecyclePolicy", 1);
     template.hasResourceProperties("AWS::DLM::LifecyclePolicy", {
       State: "ENABLED",
       PolicyDetails: {
-        ResourceTypes: ["INSTANCE"],
-        TargetTags: [{ Key: "Project", Value: "lendloop" }],
+        ResourceTypes: ["VOLUME"],
+        TargetTags: [{ Key: "Backup", Value: "daily" }],
         Schedules: [
           {
             CreateRule: { Interval: 24, IntervalUnit: "HOURS" },
@@ -176,6 +176,10 @@ describe("N8nHostStack, default mode", () => {
         ],
       },
     });
+    // The root volume is disposable: nothing marks it for backup.
+    const [inst] = Object.values(template.findResources("AWS::EC2::Instance"));
+    expect(JSON.stringify(inst)).not.toContain("daily");
+    expect(JSON.stringify(inst.Properties.Tags)).not.toContain("Backup");
   });
 
   it("alarms by email when the status check fails for two minutes", () => {
@@ -268,6 +272,80 @@ describe("N8nHostStack, default mode", () => {
     expect(userData).toContain("PARAMETER_PATH='/lendloop/n8n/'");
     // The script's own interpreter line is not repeated in the middle of the file.
     expect(userData.match(/#!\/bin\/bash/g)).toHaveLength(1);
+  });
+});
+
+describe("N8nHostStack, data volume", () => {
+  let stack: N8nHostStack;
+  let template: Template;
+  beforeAll(() => {
+    ({ stack, template } = build());
+  });
+
+  const dataVolume = () => {
+    const found = Object.entries(template.findResources("AWS::EC2::Volume"));
+    expect(found).toHaveLength(1);
+    return found[0];
+  };
+
+  it("is one encrypted gp3 volume of 10 GiB that is deleted with the stack", () => {
+    const [, vol] = dataVolume();
+    expect(vol.Properties).toMatchObject({ Size: 10, VolumeType: "gp3", Encrypted: true });
+    expect(vol.DeletionPolicy).toBe("Delete");
+    expect(vol.UpdateReplacePolicy).toBe("Delete");
+  });
+
+  it("sits in the subnet's zone, without reading the instance", () => {
+    const [, vol] = dataVolume();
+    const subnet = Object.values(template.findResources("AWS::EC2::Subnet"))[0];
+    expect(vol.Properties.AvailabilityZone).toEqual(subnet.Properties.AvailabilityZone);
+  });
+
+  it("carries Project=lendloop and Backup=daily", () => {
+    const [, vol] = dataVolume();
+    const tags = vol.Properties.Tags as { Key: string; Value: string }[];
+    expect(tags).toContainEqual({ Key: "Project", Value: "lendloop" });
+    expect(tags).toContainEqual({ Key: "Backup", Value: "daily" });
+  });
+
+  it("does not depend on the bundle: no asset hash in its id or properties", () => {
+    const [id, vol] = dataVolume();
+    const asset = stack.node.findChild("ServerBundle") as unknown as { assetHash: string };
+    expect(asset.assetHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(id).not.toContain(asset.assetHash.slice(0, 8));
+    expect(JSON.stringify(vol)).not.toContain(asset.assetHash);
+    expect(vol.DependsOn ?? []).toEqual([]);
+  });
+
+  it("is attached at /dev/sdf by the new instance itself, so a replaced instance can take it over", () => {
+    // A CloudFormation volume attachment would fail on replacement (the volume is still attached to
+    // the old instance while the new one is made), so the attach happens at boot with retries.
+    template.resourceCountIs("AWS::EC2::VolumeAttachment", 0);
+    const [inst] = Object.values(template.findResources("AWS::EC2::Instance"));
+    const userData = JSON.stringify(inst.Properties.UserData);
+    const [volumeId] = dataVolume();
+    expect(userData).toContain("aws ec2 attach-volume");
+    expect(userData).toContain("--device /dev/sdf");
+    expect(userData).toContain("DATA_VOLUME_ID");
+    expect(userData).toContain(volumeId);
+    // The attach happens before the bundle's own script runs.
+    expect(userData.indexOf("attach-volume")).toBeLessThan(userData.indexOf("echo stub provision"));
+  });
+
+  it("lets the instance attach and look up only this volume", () => {
+    const [volumeId] = dataVolume();
+    const statements = Object.values(template.findResources("AWS::IAM::Policy")).flatMap(
+      (p) => p.Properties.PolicyDocument.Statement as { Action: string | string[]; Resource: unknown; Condition?: unknown }[],
+    );
+    const attach = statements.filter((s) => [s.Action].flat().includes("ec2:AttachVolume"));
+    expect(attach.length).toBeGreaterThan(0);
+    const text = JSON.stringify(attach);
+    expect(text).toContain(volumeId);
+    // On instances, only ones tagged for this project.
+    expect(text).toContain("ec2:ResourceTag/Project");
+    expect(text).not.toContain("ec2:DetachVolume");
+    const describe = statements.filter((s) => [s.Action].flat().includes("ec2:DescribeVolumes"));
+    expect(describe).toHaveLength(1);
   });
 });
 

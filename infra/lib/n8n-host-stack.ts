@@ -4,6 +4,8 @@ import {
   Aws,
   CfnOutput,
   Duration,
+  RemovalPolicy,
+  Size,
   Fn,
   Stack,
   StackProps,
@@ -94,6 +96,35 @@ export class N8nHostStack extends Stack {
     const bundle = new s3Assets.Asset(this, "ServerBundle", { path: bundlePath });
     const bundleBucket = this.withoutAccount(bundle.s3BucketName);
 
+    // The data volume: everything that must outlive the instance (the Compose, Postgres, n8n and Caddy
+    // volumes of Docker) lives here, not on the root volume. The root volume is disposable.
+    //
+    // Contract for provision.sh (Task 7): the volume appears on the t4g instance as an NVMe device.
+    // The user data below has already attached it by the time the script starts, and exports
+    // DATA_VOLUME_ID (for example vol-0abc...). Find it at
+    //   /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<DATA_VOLUME_ID without the dash>
+    // format it ONLY when it holds no filesystem (a taken-over volume keeps its data), mount it at
+    // /var/lib/lendloop and keep every Docker volume of Compose, Postgres, n8n and Caddy there.
+    //
+    // It is attached by the instance itself (aws ec2 attach-volume, retried), not by a
+    // CloudFormation attachment: when the instance is replaced, CloudFormation makes the new
+    // instance (and a new attachment) before it removes the old one, and an attachment to a volume
+    // that is still attached to the old instance fails. Here the new instance waits until the old
+    // one is gone and the volume is free. A first deploy and a destroy both work in order, because
+    // the instance's user data names the volume: the volume is made first and removed last.
+    //
+    // The volume is in the subnet's zone and depends on nothing from the bundle or the user data,
+    // so a bundle change replaces the instance and leaves this volume as it is. Daily snapshots
+    // (tag Backup=daily) outlive a destroy; the volume itself goes with the stack.
+    const dataVolume = new ec2.Volume(this, "DataVolume", {
+      availabilityZone: this.availabilityZones[0],
+      size: Size.gibibytes(10),
+      volumeType: ec2.EbsDeviceVolumeType.GP3,
+      encrypted: true,
+      removalPolicy: RemovalPolicy.DESTROY,
+    });
+    Tags.of(dataVolume).add("Backup", "daily");
+
     const role = new iam.Role(this, "N8nInstanceRole", {
       assumedBy: new iam.ServicePrincipal("ec2.amazonaws.com"),
       description: "n8n host: Session Manager, the server bundle, /lendloop/n8n parameters",
@@ -114,6 +145,22 @@ export class N8nHostStack extends Stack {
       }),
     );
 
+    // Attach and look up this one volume. Describe calls cannot be limited to a resource.
+    role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ec2:AttachVolume"],
+        resources: [`arn:${Aws.PARTITION}:ec2:${Aws.REGION}:${Aws.ACCOUNT_ID}:volume/${dataVolume.volumeId}`],
+      }),
+    );
+    role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ec2:AttachVolume"],
+        resources: [`arn:${Aws.PARTITION}:ec2:${Aws.REGION}:${Aws.ACCOUNT_ID}:instance/*`],
+        conditions: { StringEquals: { [`ec2:ResourceTag/${PROJECT_TAG.key}`]: PROJECT_TAG.value } },
+      }),
+    );
+    role.addToPolicy(new iam.PolicyStatement({ actions: ["ec2:DescribeVolumes"], resources: ["*"] }));
+
     // The user data is the bundle's provision.sh, started with the location of the bundle. It holds
     // no secret: the script reads those from Parameter Store with the role above.
     const userData = ec2.UserData.forLinux();
@@ -125,11 +172,27 @@ export class N8nHostStack extends Stack {
       `export AWS_REGION=${shellQuote(this.region)}`,
       `export AWS_DEFAULT_REGION=${shellQuote(this.region)}`,
       `export PARAMETER_PATH=${shellQuote(`${PARAMETER_PATH}/`)}`,
+      `export DATA_VOLUME_ID=${shellQuote(dataVolume.volumeId)}`,
+      // Attach the data volume to this instance. On a replacement it is still attached to the old
+      // instance for a while (until CloudFormation removes it), so retry for up to 30 minutes. The
+      // Elastic IP also attaches shortly after boot, so network calls in this script retry too.
+      "TOKEN=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')",
+      'INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)',
+      "holder=none",
+      "for attempt in $(seq 1 90); do",
+      '  holder=$(aws ec2 describe-volumes --volume-ids "$DATA_VOLUME_ID" --query "Volumes[0].Attachments[0].InstanceId" --output text 2>/dev/null || true)',
+      '  if [ "$holder" = "$INSTANCE_ID" ]; then break; fi',
+      '  aws ec2 attach-volume --volume-id "$DATA_VOLUME_ID" --instance-id "$INSTANCE_ID" --device /dev/sdf >/dev/null 2>&1 || true',
+      "  sleep 20",
+      "done",
+      '[ "$holder" = "$INSTANCE_ID" ] || holder=$(aws ec2 describe-volumes --volume-ids "$DATA_VOLUME_ID" --query "Volumes[0].Attachments[0].InstanceId" --output text 2>/dev/null || true)',
+      '[ "$holder" = "$INSTANCE_ID" ] || { echo "data volume $DATA_VOLUME_ID did not attach" >&2; exit 1; }',
+      'for attempt in $(seq 1 60); do [ -e "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${DATA_VOLUME_ID//-/}" ] && break; sleep 2; done',
       stripShebang(provision),
     );
 
     // One t4g.small. userDataCausesReplacement is on, so any change to the user data (and therefore
-    // to the bundle's contents) replaces the instance and the database on it. Deliberate.
+    // to the bundle's contents) replaces the instance. The data is on its own volume and survives.
     const instance = new ec2.Instance(this, "N8nInstance", {
       instanceName: "lendloop-n8n",
       vpc,
@@ -161,7 +224,8 @@ export class N8nHostStack extends Stack {
       instanceId: instance.instanceId,
     });
 
-    // Daily snapshots of the instance's volumes, the last seven kept. They outlive `cdk destroy`.
+    // Daily snapshots of the data volume (tag Backup=daily), the last seven kept. They outlive
+    // `cdk destroy`. The root volume is disposable and is not snapshotted.
     const dlmRole = new iam.Role(this, "SnapshotRole", {
       assumedBy: new iam.ServicePrincipal("dlm.amazonaws.com"),
       managedPolicies: [
@@ -174,8 +238,8 @@ export class N8nHostStack extends Stack {
       executionRoleArn: dlmRole.roleArn,
       policyDetails: {
         policyType: "EBS_SNAPSHOT_MANAGEMENT",
-        resourceTypes: ["INSTANCE"],
-        targetTags: [{ key: PROJECT_TAG.key, value: PROJECT_TAG.value }],
+        resourceTypes: ["VOLUME"],
+        targetTags: [{ key: "Backup", value: "daily" }],
         schedules: [
           {
             name: "daily",
@@ -218,6 +282,7 @@ export class N8nHostStack extends Stack {
       description: "Point the n8n DNS A record (DNS only) at this address",
     });
     new CfnOutput(this, "InstanceId", { value: instance.instanceId });
+    new CfnOutput(this, "DataVolumeId", { value: dataVolume.volumeId });
 
     Tags.of(this).add(PROJECT_TAG.key, PROJECT_TAG.value);
   }
