@@ -137,9 +137,24 @@ function volumesOf(service) {
     } else if (long) {
       const source = line.match(/^\s*source:\s*(\S+)/);
       if (source) long.source = unquote(source[1]);
+      const create = line.match(/^\s*create_host_path:\s*(\S+)/);
+      if (create) long.createHostPath = unquote(create[1]).toLowerCase();
     }
   }
   return mounts;
+}
+
+// Every environment setting of a service as [name, value], in the map form (NAME: value) or the list form
+// (- NAME=value).
+function envEntries(service) {
+  const entries = [];
+  for (const line of blockOf(service, "environment") ?? []) {
+    const map = line.match(/^\s+([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$/);
+    const list = line.match(/^\s+-\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (map) entries.push([map[1], unquote(map[2])]);
+    else if (list) entries.push([list[1], unquote(list[2])]);
+  }
+  return entries;
 }
 
 // An environment setting of a service, in the map form (NAME: value) or the list form (- NAME=value).
@@ -169,6 +184,13 @@ function checkCompose(text, referenceText, problems) {
   const file = "docker-compose.yml";
   const add = (message) => problems.push(`${file}: ${message}`);
   const { top, services } = parseCompose(text);
+
+  // The parser below reads one plain style of YAML, and these are the ways of writing it differently that would
+  // hide a setting from it (an env_file or a port brought in by a merge, say), so they are refused outright.
+  const plainYaml = withoutComments(text);
+  if (/^\s*<<:/m.test(plainYaml) || /^\s*(extends|include):/m.test(plainYaml) || /(:|-)\s+[&*][A-Za-z0-9_][\w-]*/.test(plainYaml)) {
+    add("uses YAML merge keys (<<:), anchors or aliases (& and *), extends or include, which this check does not read: write each service out in full");
+  }
 
   if (top.has("volumes")) {
     add(`top-level volumes: named volumes live on the root volume, which is thrown away with the instance; use bind mounts under ${DATA_ROOT}/`);
@@ -238,6 +260,10 @@ function checkCompose(text, referenceText, problems) {
         add(`${service.name}: volume ${source} is a named volume, which lives on the root volume; use a bind mount under ${DATA_ROOT}/`);
       } else if (!source.startsWith(`${DATA_ROOT}/`) || source.split("/").includes("..")) {
         add(`${service.name}: bind mount ${source} is not under ${DATA_ROOT}/, so it is lost when the instance is replaced`);
+      } else if (mount.form !== "long" || mount.createHostPath !== "false") {
+        add(
+          `${service.name}: bind mount ${source} must be written in the long form with create_host_path: false, so that Docker refuses to start the container when the data volume is not mounted, instead of creating the folder on the root disk`,
+        );
       }
     }
 
@@ -263,11 +289,38 @@ function checkCompose(text, referenceText, problems) {
       }
     }
 
-    if (repo === "n8nio/n8n") {
-      const secure = envOf(service, "N8N_SECURE_COOKIE");
-      if (secure === undefined || secure.toLowerCase() !== "true") {
-        add(`${service.name}: N8N_SECURE_COOKIE must be set to "true": the editor is on https`);
+    // A secret is read from the environment of the host by ${NAME:?message}: never a literal in the file, and never
+    // an interpolation that carries on when the value is missing. (The four names that must not reach a container
+    // are reported above.)
+    for (const [name, value] of envEntries(service)) {
+      const isSecret = /(KEY|TOKEN|PASSWORD|SECRET)$/.test(name) && !NOT_FOR_CONTAINERS.includes(name);
+      if (isSecret && !/^\$\{[A-Za-z_][A-Za-z0-9_]*:\?[^}]+\}$/.test(value)) {
+        add(`${service.name}: ${name} must be a \${NAME:?message} interpolation, never a literal value`);
       }
+    }
+
+    if (repo === "n8nio/n8n") {
+      // The settings the host depends on: https all the way, one proxy, workflows that cannot read the
+      // environment, and Code steps that run in the runners container.
+      const must = (name, accept, message) => {
+        const value = envOf(service, name);
+        if (value === undefined || !accept(value)) add(`${service.name}: ${name} ${message}`);
+      };
+      const publicUrl = (value) => {
+        try {
+          const url = new URL(value);
+          return url.protocol === "https:" && url.host === HOSTNAME;
+        } catch {
+          return false;
+        }
+      };
+      must("N8N_SECURE_COOKIE", (value) => value.toLowerCase() === "true", 'must be set to "true": the editor is on https');
+      must("N8N_BLOCK_ENV_ACCESS_IN_NODE", (value) => value.toLowerCase() === "true", 'must be set to "true": workflows read their secrets from credentials, never from the environment');
+      must("N8N_PROXY_HOPS", (value) => value === "1", 'must be set to "1": Caddy is the one proxy in front of n8n');
+      must("N8N_PROTOCOL", (value) => value.toLowerCase() === "https", 'must be set to "https"');
+      must("N8N_EDITOR_BASE_URL", publicUrl, `must be set to the https address of ${HOSTNAME}`);
+      must("N8N_WEBHOOK_URL", publicUrl, `must be set to the https address of ${HOSTNAME}`);
+      must("N8N_RUNNERS_MODE", (value) => value === "external", 'must be set to "external": Code steps run in the runners container');
     }
   }
   if (caddy === null) add("no service runs caddy");

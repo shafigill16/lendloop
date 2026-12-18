@@ -67,6 +67,12 @@ ${LOGGING}
       DB_POSTGRESDB_PASSWORD: "\${POSTGRES_PASSWORD:?missing}"
       N8N_ENCRYPTION_KEY: "\${N8N_ENCRYPTION_KEY:?missing}"
       N8N_SECURE_COOKIE: "true"
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      N8N_PROXY_HOPS: "1"
+      N8N_PROTOCOL: https
+      N8N_EDITOR_BASE_URL: https://n8n.shafigill.com/
+      N8N_WEBHOOK_URL: https://n8n.shafigill.com/
+      N8N_RUNNERS_MODE: external
     volumes:
       - type: bind
         source: /var/lib/lendloop/n8n
@@ -163,6 +169,9 @@ function deployFolder({ compose = CLEAN_COMPOSE, caddyfile = CLEAN_CADDYFILE, pr
 }
 
 const check = (files) => checkDeploy(deployFolder(files), { referenceCompose: reference });
+
+// The first-boot script that goes with a compose file (for now one script fits every compose file here).
+const provisionFor = () => CLEAN_PROVISION;
 
 // A copy of `text` with `from` replaced by `to`. Fails the test when `from` is not there, so a fixture that
 // changed shape cannot leave a test passing for nothing.
@@ -340,9 +349,164 @@ describe("one problem for each rule", () => {
       expect(check({ compose })).toEqual([expect.stringMatching(/runners.*\/srv\/runner/)]);
     });
 
+    // create_host_path: false makes Docker refuse to start a container whose folder is missing (the data volume
+    // did not mount) instead of creating the folder on the root disk and starting on empty data.
+    describe("a bind under the data volume must refuse to create its folder", () => {
+      const LONG_N8N =
+        "      - type: bind\n        source: /var/lib/lendloop/n8n\n        target: /home/node/.n8n\n        bind:\n          create_host_path: false\n";
+
+      test("the short form", () => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, "      - /var/lib/lendloop/n8n:/home/node/.n8n\n");
+        expect(check({ compose })).toEqual([expect.stringMatching(/n8n.*\/var\/lib\/lendloop\/n8n.*create_host_path/)]);
+      });
+
+      test("the short form with a mode", () => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, "      - /var/lib/lendloop/n8n:/home/node/.n8n:rw\n");
+        expect(check({ compose })).toEqual([expect.stringMatching(/n8n.*create_host_path/)]);
+      });
+
+      test.each(["true", "True", "yes", "1"])("create_host_path: %s", (value) => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, LONG_N8N.replace("create_host_path: false", `create_host_path: ${value}`));
+        expect(check({ compose })).toEqual([expect.stringMatching(/n8n.*create_host_path/)]);
+      });
+
+      test("the long form with no create_host_path at all, which defaults to creating it", () => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, "      - type: bind\n        source: /var/lib/lendloop/n8n\n        target: /home/node/.n8n\n");
+        expect(check({ compose })).toEqual([expect.stringMatching(/n8n.*create_host_path/)]);
+      });
+
+      test("the long form with a bind section that leaves it out", () => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, LONG_N8N.replace("          create_host_path: false\n", "          propagation: rprivate\n"));
+        expect(check({ compose })).toEqual([expect.stringMatching(/n8n.*create_host_path/)]);
+      });
+
+      test.each(["false", '"false"', "False", "FALSE"])("create_host_path: %s is fine", (value) => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, LONG_N8N.replace("create_host_path: false", `create_host_path: ${value}`));
+        expect(check({ compose })).toEqual([]);
+      });
+
+      test("a bind outside the data volume says that it is outside, not that create_host_path is missing", () => {
+        const compose = swap(CLEAN_COMPOSE, LONG_N8N, LONG_N8N.replace("/var/lib/lendloop/n8n", "/srv/n8n"));
+        expect(check({ compose })).toEqual([expect.stringMatching(/\/srv\/n8n.*not under/)]);
+      });
+    });
+
     test("the Caddyfile from the bundle folder is the one bind mount that may live elsewhere", () => {
       expect(CLEAN_COMPOSE).toContain("./Caddyfile:/etc/caddy/Caddyfile:ro");
       expect(check({})).toEqual([]);
+    });
+  });
+
+  describe("the compose file is read in the one style this check understands", () => {
+    test("a merge key, with the anchor it merges", () => {
+      const compose = swap(
+        swap(CLEAN_COMPOSE, "services:\n", "x-common: &common\n  restart: unless-stopped\n\nservices:\n"),
+        "  runners:\n    image:",
+        "  runners:\n    <<: *common\n    image:",
+      );
+      expect(check({ compose })).toEqual([expect.stringMatching(/merge keys|anchors/)]);
+    });
+
+    test("a merge key that brings in an env_file, which is how the other rules would be skirted", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) => swap(text, "    image:", "    <<: *common\n    image:"));
+      expect(check({ compose })).toEqual([expect.stringMatching(/merge keys|anchors/)]);
+    });
+
+    test("extends", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) => swap(text, "    image:", "    extends:\n      service: n8n\n    image:"));
+      expect(check({ compose })).toEqual([expect.stringMatching(/extends/)]);
+    });
+
+    test("include", () => {
+      expect(check({ compose: `include:\n  - other.yml\n\n${CLEAN_COMPOSE}` })).toEqual([expect.stringMatching(/include/)]);
+    });
+
+    test("an anchor on a value, and an alias of it", () => {
+      const anchored = inService(CLEAN_COMPOSE, "caddy", (text) => swap(text, "mem_limit: 128m", "mem_limit: &mem 128m"));
+      expect(check({ compose: anchored })).toEqual([expect.stringMatching(/anchors/)]);
+      const aliased = inService(CLEAN_COMPOSE, "caddy", (text) => swap(text, "mem_limit: 128m", "mem_limit: *mem"));
+      expect(check({ compose: aliased })).toEqual([expect.stringMatching(/anchors/)]);
+    });
+
+    test("an anchor in a list", () => {
+      const compose = inService(CLEAN_COMPOSE, "caddy", (text) => swap(text, '      - "80:80"\n', '      - &http "80:80"\n'));
+      expect(check({ compose }).join("\n")).toMatch(/anchors/);
+    });
+
+    test("an ampersand or an asterisk inside a quoted value, or a comment, is not an anchor", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) =>
+        swap(text, "      N8N_RUNNERS_AUTH_TOKEN:", '      N8N_NOTE: "a&b *c"   # &anchor *alias <<: merge\n      N8N_RUNNERS_AUTH_TOKEN:'),
+      );
+      expect(check({ compose })).toEqual([]);
+    });
+
+    test("the words extends and include inside a value are not the keys", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) =>
+        swap(text, "      N8N_RUNNERS_AUTH_TOKEN:", '      N8N_NOTE: "this extends: and include: nothing"\n      N8N_RUNNERS_AUTH_TOKEN:'),
+      );
+      expect(check({ compose })).toEqual([]);
+    });
+  });
+
+  describe("the n8n settings that the host depends on", () => {
+    test.each([
+      ["N8N_BLOCK_ENV_ACCESS_IN_NODE", 'N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"', 'N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"'],
+      ["N8N_BLOCK_ENV_ACCESS_IN_NODE", 'N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"', "N8N_BLOCK_ENV_ACCESS_IN_NODE: false"],
+      ["N8N_BLOCK_ENV_ACCESS_IN_NODE", '      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"\n', ""],
+      ["N8N_PROXY_HOPS", 'N8N_PROXY_HOPS: "1"', 'N8N_PROXY_HOPS: "2"'],
+      ["N8N_PROXY_HOPS", 'N8N_PROXY_HOPS: "1"', 'N8N_PROXY_HOPS: "0"'],
+      ["N8N_PROXY_HOPS", '      N8N_PROXY_HOPS: "1"\n', ""],
+      ["N8N_PROTOCOL", "N8N_PROTOCOL: https", "N8N_PROTOCOL: http"],
+      ["N8N_PROTOCOL", "      N8N_PROTOCOL: https\n", ""],
+      ["N8N_EDITOR_BASE_URL", "N8N_EDITOR_BASE_URL: https://n8n.shafigill.com/", "N8N_EDITOR_BASE_URL: http://n8n.shafigill.com/"],
+      ["N8N_EDITOR_BASE_URL", "N8N_EDITOR_BASE_URL: https://n8n.shafigill.com/", "N8N_EDITOR_BASE_URL: https://elsewhere.example.test/"],
+      ["N8N_EDITOR_BASE_URL", "      N8N_EDITOR_BASE_URL: https://n8n.shafigill.com/\n", ""],
+      ["N8N_WEBHOOK_URL", "N8N_WEBHOOK_URL: https://n8n.shafigill.com/", "N8N_WEBHOOK_URL: http://n8n.shafigill.com/"],
+      ["N8N_WEBHOOK_URL", "N8N_WEBHOOK_URL: https://n8n.shafigill.com/", "N8N_WEBHOOK_URL: https://elsewhere.example.test/"],
+      ["N8N_WEBHOOK_URL", "      N8N_WEBHOOK_URL: https://n8n.shafigill.com/\n", ""],
+      ["N8N_RUNNERS_MODE", "N8N_RUNNERS_MODE: external", "N8N_RUNNERS_MODE: internal"],
+      ["N8N_RUNNERS_MODE", "      N8N_RUNNERS_MODE: external\n", ""],
+    ])("%s broken: %s", (name, from, to) => {
+      expect(check({ compose: swap(CLEAN_COMPOSE, from, to) })).toEqual([expect.stringMatching(new RegExp(`n8n.*${name}`))]);
+    });
+
+    test("the settings written in the list form are read too", () => {
+      const listed = inService(CLEAN_COMPOSE, "n8n", (text) =>
+        text.replace(/ {4}environment:\n(?: {6}.*\n)+/, "    environment:\n      - N8N_SECURE_COOKIE=true\n      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false\n"),
+      );
+      expect(check({ compose: listed }).join("\n")).toMatch(/N8N_BLOCK_ENV_ACCESS_IN_NODE/);
+    });
+  });
+
+  describe("secrets are interpolated, never written in the file", () => {
+    test.each([
+      ["N8N_ENCRYPTION_KEY", 'N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY:?missing}"', 'N8N_ENCRYPTION_KEY: "literal"'],
+      ["N8N_ENCRYPTION_KEY", 'N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY:?missing}"', 'N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY}"'],
+      ["N8N_ENCRYPTION_KEY", 'N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY:?missing}"', 'N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY:-fallback}"'],
+      ["DB_POSTGRESDB_PASSWORD", 'DB_POSTGRESDB_PASSWORD: "${POSTGRES_PASSWORD:?missing}"', "DB_POSTGRESDB_PASSWORD: literal"],
+      ["POSTGRES_PASSWORD", 'POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?missing}"', "POSTGRES_PASSWORD: literal"],
+      ["N8N_RUNNERS_AUTH_TOKEN", 'N8N_RUNNERS_AUTH_TOKEN: "${N8N_RUNNERS_AUTH_TOKEN:?missing}"', "N8N_RUNNERS_AUTH_TOKEN: literal"],
+    ])("%s written as %s", (name, from, to) => {
+      const compose = swap(CLEAN_COMPOSE, from, to);
+      const problems = check({ compose, provision: provisionFor(compose) });
+      expect(problems).toEqual([expect.stringContaining(name)]);
+    });
+
+    test.each(["SOME_API_KEY", "OTHER_SECRET", "ANOTHER_TOKEN", "YET_ANOTHER_PASSWORD", "KEY"])("a new variable called %s with a literal value", (name) => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) => swap(text, "      N8N_RUNNERS_AUTH_TOKEN:", `      ${name}: literal\n      N8N_RUNNERS_AUTH_TOKEN:`));
+      expect(check({ compose })).toEqual([expect.stringContaining(name)]);
+    });
+
+    test("names that only look like secrets are left alone", () => {
+      const compose = inService(CLEAN_COMPOSE, "runners", (text) =>
+        swap(text, "      N8N_RUNNERS_AUTH_TOKEN:", "      KEYBOARD_LAYOUT: us\n      TOKEN_TTL_SECONDS: 60\n      N8N_RUNNERS_AUTH_TOKEN:"),
+      );
+      expect(check({ compose })).toEqual([]);
+    });
+
+    test("the four names that must not reach a container are one problem each, not two", () => {
+      const compose = swap(CLEAN_COMPOSE, '      N8N_SECURE_COOKIE: "true"', '      N8N_SECURE_COOKIE: "true"\n      LENDLOOP_TO_N8N_SECRET: "literal"');
+      expect(check({ compose })).toEqual([expect.stringContaining("LENDLOOP_TO_N8N_SECRET")]);
     });
   });
 
