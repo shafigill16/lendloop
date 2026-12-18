@@ -16,7 +16,12 @@ export default defineConfig({
         resolve: { tsconfigPaths: true },
         test: {
           name: "frontend",
-          include: ["lib/**/*.test.ts", "components/**/*.test.tsx"],
+          include: [
+            "lib/**/*.test.ts",
+            "components/**/*.test.tsx",
+            // Route handlers and pages, which are not under lib/ or components/.
+            "app/**/*.test.{ts,tsx}",
+          ],
           environment: "node",
         },
       },

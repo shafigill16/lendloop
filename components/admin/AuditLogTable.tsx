@@ -27,6 +27,7 @@ const ACTION_LABELS: Record<AuditAction, string> = {
   "automation.reminders_run": "Overdue reminders run",
   "automation.paused": "Notifications paused",
   "automation.resumed": "Notifications resumed",
+  "reviewer.link_used": "Reviewer link used",
 };
 
 // An action this page has no words for is shown as it was stored rather than hidden.

@@ -14,6 +14,7 @@ describe("actionLabel", () => {
     );
     expect(actionLabel("automation.paused")).toBe("Notifications paused");
     expect(actionLabel("automation.resumed")).toBe("Notifications resumed");
+    expect(actionLabel("reviewer.link_used")).toBe("Reviewer link used");
   });
 
   test("shows an action it has no words for as it was stored", () => {

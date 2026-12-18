@@ -10,10 +10,12 @@ export type AuditAction =
   | "automation.retried"
   | "automation.reminders_run"
   | "automation.paused"
-  | "automation.resumed";
+  | "automation.resumed"
+  | "reviewer.link_used";
 
-// One row per change an admin or the operator makes to someone else's data. It is written in
-// the same mutation as the change, so the log can never miss one or show one that did not happen.
+// One row per change an admin or the operator makes to someone else's data, and one for each use
+// of the reviewer link (convex/reviewer.ts). A change is written in the same mutation as the
+// change, so the log can never miss one or show one that did not happen.
 export async function writeAudit(
   ctx: MutationCtx,
   e: {
