@@ -49,7 +49,8 @@ export async function GET(request: NextRequest): Promise<Response> {
     const now = Date.now();
     if (!limiter.allow(clientAddress(request.headers), now)) return refuse();
 
-    // Read now, not when the server started, so a change to a variable on the host is enough.
+    // Read now, not when the server started. That only matters within one deployment: on Vercel a
+    // changed variable reaches a new deployment only (see lib/reviewer-link.ts).
     const env = readReviewerEnv();
     const result = checkReviewerRequest({
       code: request.nextUrl.searchParams.get("code"),

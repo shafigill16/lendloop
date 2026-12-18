@@ -228,7 +228,9 @@ describe("anything else", () => {
 });
 
 describe("the variables", () => {
-  test("are read when the request comes: clearing the code switches the link off with no deploy", async () => {
+  // What this pins is that they are read per request, so within one deployment a change shows at
+  // once. It says nothing about a host: on Vercel a changed variable reaches a new deployment only.
+  test("are read when each request comes, so within one deployment clearing the code switches the link off", async () => {
     expect((await visit(CODE)).status).toBe(307);
 
     vi.stubEnv("REVIEWER_LINK_CODE", "");
@@ -247,7 +249,7 @@ describe("the variables", () => {
     expect((await visit(CODE)).status).toBe(404);
   });
 
-  test("a new code takes the place of the old one at once", async () => {
+  test("within one deployment a new code takes the place of the old one on the next request", async () => {
     vi.stubEnv("REVIEWER_LINK_CODE", "n".repeat(40));
 
     expect((await visit(CODE)).status).toBe(404);

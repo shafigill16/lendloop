@@ -7,8 +7,11 @@ import { createHash, timingSafeEqual } from "node:crypto";
 //   REVIEWER_LINK_EXPIRES  an ISO 8601 date and time with a zone, "2026-12-31T23:59:59Z": when it ends
 //   REVIEWER_USER_ID       the Clerk id of the demo account the link signs in as
 //
-// Clear or change any one of them and the link stops working at once: the route reads them when a
-// request comes in, so that is a change of a Vercel variable and no deploy.
+// The route reads them when each request comes in, not once when the server starts, so within one
+// deployment a change shows at once. On Vercel, though, a variable that is changed or removed
+// reaches only a NEW deployment: to switch the link off, or to change its code, change the
+// variable and then redeploy production (redeploying the same commit is enough). The end date is
+// the one switch that needs nothing done: when it passes, the link is off.
 
 export type ReviewerCheck = "ok" | "off" | "expired" | "wrong";
 
