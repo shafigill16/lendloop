@@ -3,7 +3,7 @@ import { withSentryConfig } from "@sentry/nextjs/config";
 import { cspFromEnv } from "./lib/csp";
 
 // The content security policy is read from the environment each time the config loads. It is sent
-// as report-only until CSP_REPORT_ONLY is unset (or not "true"), which is the live pass's switch.
+// as report-only unless CSP_REPORT_ONLY is exactly "false", which is the live pass's switch.
 const csp = cspFromEnv(process.env);
 
 // Sent with every response.

@@ -122,7 +122,7 @@ describe("buildCsp", () => {
     expect(connect).toContain("https://o1.ingest.sentry.io");
   });
 
-  it("allows eval and websockets only when asked for development", () => {
+  it("allows eval only when asked for development", () => {
     const dev = buildCsp({ ...base, development: true }).value;
     expect(directive(dev, "script-src")).toContain("'unsafe-eval'");
     expect(buildCsp(base).value).not.toContain("'unsafe-eval'");
@@ -135,12 +135,25 @@ describe("cspFromEnv", () => {
     NEXT_PUBLIC_CONVEX_URL: "https://happy-animal-123.convex.cloud",
   };
 
-  it("enforces unless CSP_REPORT_ONLY is true", () => {
-    expect(cspFromEnv({ ...full }).key).toBe("Content-Security-Policy");
+  it("enforces only when CSP_REPORT_ONLY is exactly \"false\"", () => {
     expect(cspFromEnv({ ...full, CSP_REPORT_ONLY: "false" }).key).toBe("Content-Security-Policy");
-    expect(cspFromEnv({ ...full, CSP_REPORT_ONLY: "true" }).key).toBe(
-      "Content-Security-Policy-Report-Only",
-    );
+  });
+
+  it("is report-only when CSP_REPORT_ONLY is unset, true, empty or anything else", () => {
+    for (const value of [undefined, "true", "", "FALSE", "0", "no", " false"]) {
+      expect(cspFromEnv({ ...full, CSP_REPORT_ONLY: value }).key).toBe(
+        "Content-Security-Policy-Report-Only",
+      );
+    }
+  });
+
+  it("allows eval only when NODE_ENV is development", () => {
+    const scriptSrc = (nodeEnv: string | undefined) =>
+      directive(cspFromEnv({ ...full, CSP_REPORT_ONLY: "false", NODE_ENV: nodeEnv }).value, "script-src");
+    expect(scriptSrc("development")).toContain("'unsafe-eval'");
+    expect(scriptSrc("production")).not.toContain("'unsafe-eval'");
+    expect(scriptSrc("test")).not.toContain("'unsafe-eval'");
+    expect(scriptSrc(undefined)).not.toContain("'unsafe-eval'");
   });
 
   it("falls back to report-only with local defaults when Clerk or Convex is missing", () => {

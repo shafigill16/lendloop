@@ -98,9 +98,10 @@ export function buildCsp(opts: CspOptions): { key: string; value: string } {
   };
 }
 
-// Builds the header from the environment next.config.ts runs in. With the Clerk or the Convex
-// value missing (or not an address) it sends the report-only header with local defaults, so a
-// mistake in configuration can never block the site.
+// Builds the header from the environment next.config.ts runs in. It enforces only when
+// CSP_REPORT_ONLY is exactly "false"; unset, or anything else, sends it report-only, so a forgotten
+// variable can never block sign-in on a first deploy. With the Clerk or the Convex value missing (or
+// not an address) it is report-only too, with local defaults.
 export function cspFromEnv(env: Record<string, string | undefined>): { key: string; value: string } {
   const clerk = toOrigin(env.NEXT_PUBLIC_CLERK_FRONTEND_API_URL);
   const convex = toOrigin(env.NEXT_PUBLIC_CONVEX_URL);
@@ -110,7 +111,7 @@ export function cspFromEnv(env: Record<string, string | undefined>): { key: stri
     clerkAccountsHost: env.CLERK_ACCOUNTS_URL,
     convexUrl: convex ?? LOCAL_CONVEX_URL,
     sentryIngest: sentryIngestOrigin(env.NEXT_PUBLIC_SENTRY_DSN),
-    reportOnly: !complete || env.CSP_REPORT_ONLY === "true",
+    reportOnly: !complete || env.CSP_REPORT_ONLY !== "false",
     development: env.NODE_ENV === "development",
   });
 }
