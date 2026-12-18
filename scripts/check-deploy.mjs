@@ -273,6 +273,38 @@ function checkCompose(text, referenceText, problems) {
   if (caddy === null) add("no service runs caddy");
 }
 
+// The top level of a Caddyfile, from its text without comments: { sites, globals, stray }. A block opens on a line
+// that ends with { and closes on a line that is only }; the line that opens a block at the top is its header.
+// `sites` are the blocks with an address, `globals` the ones without (the global options), and `stray` the lines
+// at the top that open nothing (a site written without braces, a directive outside every block). Each block
+// holds its lines, with how deep each one is (1 is the block's own level).
+function caddyBlocks(code) {
+  const sites = [];
+  const globals = [];
+  const stray = [];
+  let depth = 0;
+  let block = null;
+  for (const raw of code.split("\n")) {
+    const line = raw.trim();
+    if (line === "") continue;
+    if (depth === 0) {
+      if (line.endsWith("{")) {
+        block = { header: line, lines: [] };
+        (line === "{" ? globals : sites).push(block);
+        depth = 1;
+      } else {
+        stray.push(line);
+      }
+    } else if (line === "}") {
+      depth -= 1;
+    } else {
+      block.lines.push({ text: line, depth });
+      if (line.endsWith("{")) depth += 1;
+    }
+  }
+  return { sites, globals, stray };
+}
+
 // The named matchers of a Caddyfile: { name, paths, methods, notMethods }, from the one-line form
 // (`@name path /a /b`) and the block form (`@name { path /a ... not method POST }`).
 function matchersOf(code) {
@@ -306,12 +338,20 @@ function checkCaddyfile(text, problems) {
   const answers = [...code.matchAll(/^\s*respond\s+@(\S+)\s+(\d{3})\b/gm)].map((match) => ({ name: match[1], status: Number(match[2]) }));
   const answeredWith = (matcher, accept) => answers.some((answer) => answer.name === matcher.name && accept(answer.status));
 
-  if (!new RegExp(`^${HOSTNAME.replaceAll(".", "\\.")}\\b[^\\n{]*\\{`, "m").test(code)) {
-    add(`no site for ${HOSTNAME}`);
+  // Port 80 may only answer the certificate check and redirect to https, which is what a bare host name as the
+  // site address gets from Caddy. So the site is pinned as an allow-list and not as a list of bad spellings: one
+  // block, opened by exactly the host name (no scheme, no port, no list of addresses), and none of the options
+  // that move or switch off the redirect. A deny-list misses host:80, a list with an http:// address in it,
+  // and a global http_port.
+  const { sites, globals, stray } = caddyBlocks(code);
+  const lines = [...sites, ...globals].flatMap((block) => block.lines.map((line) => line.text));
+  const plain = "port 80 may only answer the certificate check and redirect to https";
+  if (sites.length !== 1 || sites[0].header !== `${HOSTNAME} {` || stray.length > 0) {
+    add(`the only site must be one block opened by exactly \`${HOSTNAME} {\` (no scheme, no port, no list of addresses, nothing outside the block): ${plain}`);
   }
-
-  if (/^\s*http:\/\//m.test(code) || /^\s*:80\b/m.test(code) || /\bauto_https\s+(off|disable_redirects)\b/.test(code)) {
-    add("serves plain http (an http:// or :80 site, or auto_https turned off or its redirects disabled): port 80 may only answer the certificate check and redirect to https");
+  const onlyEmail = globals.length <= 1 && globals.every((block) => block.lines.every((line) => /^email\s+\S+$/.test(line.text)));
+  if (!onlyEmail || lines.some((line) => /^(bind|http_port|https_port|auto_https|servers)\b/.test(line))) {
+    add(`has a global option other than email, or a bind, http_port, https_port, auto_https or servers line, each of which can move or switch off the redirect: ${plain}`);
   }
 
   const refusesTest = matchers.some(

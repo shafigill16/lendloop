@@ -393,23 +393,69 @@ describe("one problem for each rule", () => {
       expect(check({ caddyfile })).toEqual([expect.stringContaining("/webhook/*")]);
     });
 
-    test.each([
-      ["an http:// site", `${CLEAN_CADDYFILE}\nhttp://n8n.shafigill.com {\n\treverse_proxy n8n:5678\n}\n`],
-      ["a site on :80", `${CLEAN_CADDYFILE}\n:80 {\n\treverse_proxy n8n:5678\n}\n`],
-      ["auto_https off", `{\n\tauto_https off\n}\n${CLEAN_CADDYFILE}`],
-      ["auto_https disable_redirects", `{\n\tauto_https disable_redirects\n}\n${CLEAN_CADDYFILE}`],
-    ])("%s, which would serve the editor on plain port 80", (_, caddyfile) => {
-      expect(check({ caddyfile })).toEqual([expect.stringMatching(/port 80/)]);
-    });
+    // The pin is an allow-list: one site block opened by exactly `n8n.shafigill.com {`, no global option but
+    // an email, and no bind, http_port, https_port, auto_https or servers line anywhere. Everything else
+    // that can put the editor on plain port 80 is a way round a deny-list and is refused here.
+    describe("never serves the editor on plain port 80 (an allow-list)", () => {
+      test.each([
+        ["an http:// site", `${CLEAN_CADDYFILE}\nhttp://n8n.shafigill.com {\n\treverse_proxy n8n:5678\n}\n`],
+        ["a site on :80", `${CLEAN_CADDYFILE}\n:80 {\n\treverse_proxy n8n:5678\n}\n`],
+        ["auto_https off", `{\n\tauto_https off\n}\n${CLEAN_CADDYFILE}`],
+        ["auto_https disable_redirects", `{\n\tauto_https disable_redirects\n}\n${CLEAN_CADDYFILE}`],
+        ["the host with a port on it, n8n.shafigill.com:80", swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "n8n.shafigill.com:80 {")],
+        ["the host with another port on it", swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "n8n.shafigill.com:8080 {")],
+        [
+          "a list of addresses with an http:// one in it",
+          swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "n8n.shafigill.com, http://n8n.shafigill.com {"),
+        ],
+        ["a list of two hosts", swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "n8n.shafigill.com, www.shafigill.com {")],
+        ["an https:// address, a scheme where there should be none", swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "https://n8n.shafigill.com {")],
+        ["a global http_port", `{\n\thttp_port 8080\n}\n${CLEAN_CADDYFILE}`],
+        ["a global https_port", `{\n\thttps_port 8443\n}\n${CLEAN_CADDYFILE}`],
+        ["a global servers block", `{\n\tservers {\n\t\tprotocols h1\n\t}\n}\n${CLEAN_CADDYFILE}`],
+        ["a global option that is not email", `{\n\tadmin off\n}\n${CLEAN_CADDYFILE}`],
+        ["email and another global option", `{\n\temail ops@example.com\n\tadmin off\n}\n${CLEAN_CADDYFILE}`],
+        ["two global blocks", `{\n\temail ops@example.com\n}\n{\n\temail dev@example.com\n}\n${CLEAN_CADDYFILE}`],
+        ["a bind line in the site", swap(CLEAN_CADDYFILE, "\tencode zstd gzip\n", "\tencode zstd gzip\n\tbind 0.0.0.0\n")],
+        ["a second site", `${CLEAN_CADDYFILE}\nmonitor.shafigill.com {\n\trespond 200\n}\n`],
+        ["a site with no braces, a directive outside any block", `${CLEAN_CADDYFILE}\nreverse_proxy n8n:5678\n`],
+        ["no space before the brace", swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "n8n.shafigill.com{")],
+        ["a snippet", `(plain) {\n\trespond 200\n}\n${CLEAN_CADDYFILE}`],
+      ])("%s", (_, caddyfile) => {
+        expect(check({ caddyfile })).toEqual([expect.stringMatching(/port 80/)]);
+      });
 
-    test("a comment that mentions http:// does not count", () => {
-      const caddyfile = `# never http://n8n.shafigill.com here\n${CLEAN_CADDYFILE}`;
-      expect(check({ caddyfile })).toEqual([]);
-    });
+      test("the single site written without braces is not the exact site line", () => {
+        expect(check({ caddyfile: "n8n.shafigill.com\nreverse_proxy n8n:5678\n" }).join("\n")).toMatch(/port 80/);
+      });
 
-    test("no site for n8n.shafigill.com", () => {
-      const caddyfile = swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "other.example.com {");
-      expect(check({ caddyfile })).toEqual([expect.stringContaining("n8n.shafigill.com")]);
+      test("an email global option is the one thing allowed in a global block", () => {
+        expect(check({ caddyfile: `{\n\temail ops@example.com\n}\n${CLEAN_CADDYFILE}` })).toEqual([]);
+      });
+
+      test.each(["bind", "http_port", "https_port", "auto_https", "servers"])("a %s line is refused wherever it is, even in a comment-free block of a site", (word) => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "\treverse_proxy n8n:5678\n", `\t${word} x\n\treverse_proxy n8n:5678\n`);
+        expect(check({ caddyfile })).toEqual([expect.stringMatching(/port 80/)]);
+      });
+
+      test("a comment that mentions http:// does not count", () => {
+        const caddyfile = `# never http://n8n.shafigill.com here, nor n8n.shafigill.com:80, nor auto_https off\n${CLEAN_CADDYFILE}`;
+        expect(check({ caddyfile })).toEqual([]);
+      });
+
+      test("a matcher or a directive with the same word in it is not a bind line", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "\tencode zstd gzip\n", "\tencode zstd gzip\n\t@bind path /bind /servers\n\trespond @bind 404\n");
+        expect(check({ caddyfile })).toEqual([]);
+      });
+
+      test("no site for n8n.shafigill.com", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "n8n.shafigill.com {", "other.example.com {");
+        expect(check({ caddyfile })).toEqual([expect.stringContaining("n8n.shafigill.com")]);
+      });
+
+      test("no site block at all", () => {
+        expect(check({ caddyfile: "# nothing here\n" }).join("\n")).toContain("n8n.shafigill.com");
+      });
     });
   });
 
