@@ -15,11 +15,27 @@ import { adminMutation } from "./lib/functions";
 // written here. That use still leaves the route's own line in the host's logs ("a sign-in token was
 // issued"), and what the demo admin then does as an admin is audited one change at a time.
 
+// How long one row stands for. Any admin session can call recordUse, the demo account's included,
+// so without this it could append rows without end and push everything else out of the 100 the
+// audit tab shows. A second use inside the minute is, for the log's purpose, the same use. (Two
+// reviewers who open the link within a minute of each other, both as the demo account, are
+// therefore one entry; the route's own line, one for each token issued, still counts both.)
+const ROW_WINDOW_MS = 60_000;
+
 // One audit row for one use of the link: the admin who used it, and the admin it was used as, which
-// is the same account.
+// is the same account. Skipped when this admin already has one for the link under a minute old.
 export const recordUse = adminMutation({
   args: {},
   handler: async (ctx) => {
+    const now = Date.now();
+    // Newest first, and no further back than the minute: nothing older can hold this call back, so
+    // the scan stops at the first row that is, and reads only what was written in the last minute.
+    for await (const row of ctx.db.query("auditLog").order("desc")) {
+      if (now - row._creationTime >= ROW_WINDOW_MS) break;
+      if (row.action === "reviewer.link_used" && row.actorId === ctx.user._id) {
+        return null;
+      }
+    }
     await writeAudit(ctx, {
       actorId: ctx.user._id,
       action: "reviewer.link_used",
