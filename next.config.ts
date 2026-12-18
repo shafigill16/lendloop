@@ -1,7 +1,13 @@
 import type { NextConfig } from "next";
+import { cspFromEnv } from "./lib/csp";
 
-// Sent with every response. A content security policy is not part of this set yet.
+// The content security policy is read from the environment each time the config loads. It is sent
+// as report-only until CSP_REPORT_ONLY is unset (or not "true"), which is the live pass's switch.
+const csp = cspFromEnv(process.env);
+
+// Sent with every response.
 const securityHeaders = [
+  csp,
   {
     key: "Strict-Transport-Security",
     value: "max-age=63072000; includeSubDomains; preload",
