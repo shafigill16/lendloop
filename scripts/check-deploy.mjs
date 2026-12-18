@@ -386,8 +386,8 @@ function matchersOf(code) {
 
 // The response header fields the site block sets for every request, from its lines: { field (lower case): value }.
 // Both forms are read: `header Field value` and a `header { Field value }` block, with the defer prefix > or none.
-// A header with a matcher (header @name Field value) is for some requests only and is not counted, and a
-// field that is deleted (-Field) is not set.
+// A header with a matcher (header @name Field value) is for some requests only and is not counted, nor is a block
+// that has a `match` line (some responses only), and a field that is deleted (-Field) is not set.
 function responseHeaders(lines) {
   const fields = new Map();
   const set = (text) => {
@@ -400,7 +400,9 @@ function responseHeaders(lines) {
     if (one) {
       set(one[1]);
     } else if (/^header\s*\{$/.test(lines[i].text)) {
-      for (let j = i + 1; j < lines.length && lines[j].depth > 1; j += 1) if (lines[j].depth === 2) set(lines[j].text);
+      const own = [];
+      for (let j = i + 1; j < lines.length && lines[j].depth > 1; j += 1) if (lines[j].depth === 2) own.push(lines[j].text);
+      if (!own.some((text) => /^match\b/.test(text))) own.forEach(set);
     }
   }
   return fields;

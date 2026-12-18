@@ -1,15 +1,17 @@
 # The only public door of the n8n host. Caddy gets and renews the certificate for this name itself, and
 # answers port 80 with the certificate check and a redirect to https: it never serves a page there.
 #
-# scripts/check-deploy.mjs pins, in this file:
+# scripts/check-deploy.mjs pins these, and only these:
 #   - the site: one block opened by exactly `n8n.shafigill.com {` (no scheme, no port, no list of addresses),
 #     no global option but email, and no bind, http_port, https_port, auto_https or servers line anywhere;
-#   - /webhook-test and /webhook-test/* refused with a 4xx for every method;
-#   - /webhook and /webhook/* answered with 405 to every method but POST;
-#   - the three response headers below, with a Strict-Transport-Security of at most one day;
-#   - a request body of at most 1 MB on /webhook/*;
+#   - a path matcher for /webhook-test/* with no method condition, answered by a respond with a 4xx status;
+#   - a path matcher for /webhook/* with `not method POST`, answered by respond 405;
+#   - Strict-Transport-Security max-age=<1 to 86400> and nothing else in its value, X-Content-Type-Options
+#     nosniff and Referrer-Policy no-referrer, each set for every request;
+#   - a request_body max_size of at most 1 MB that covers /webhook/*;
 #   - `reverse_proxy n8n:5678` as the last line of the block.
-# It does not pin `encode` or the Allow header: they are courtesies, and changing them opens nothing.
+# Not pinned: `encode`, the Allow header, and the bare paths /webhook-test and /webhook (they are in the
+# matchers below all the same).
 n8n.shafigill.com {
 	encode zstd gzip
 

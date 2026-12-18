@@ -713,6 +713,16 @@ describe("one problem for each rule", () => {
         expect(check({ caddyfile })).toEqual([]);
       });
 
+      test("a header block with a match line is for some responses only, so none of its fields counts", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, "\t\t>Referrer-Policy no-referrer\n", "\t\t>Referrer-Policy no-referrer\n\t\tmatch status 200\n");
+        expect(check({ caddyfile })).toHaveLength(3);
+      });
+
+      test("a header with a path or a named matcher is for some requests only, so it does not count", () => {
+        const caddyfile = swap(CLEAN_CADDYFILE, HEADERS, "\theader /webhook/* >Strict-Transport-Security max-age=86400\n\theader @webhook_not_post X-Content-Type-Options nosniff\n\n");
+        expect(check({ caddyfile })).toHaveLength(3);
+      });
+
       test("with all three gone it is one line for each", () => {
         expect(check({ caddyfile: swap(CLEAN_CADDYFILE, HEADERS, "") })).toHaveLength(3);
       });
