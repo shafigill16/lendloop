@@ -109,6 +109,25 @@ describe("scrubEvent", () => {
     expect(input).toEqual(copy);
   });
 
+  it("scrubs a very long run of letters and dots with no at sign quickly", () => {
+    const long = "a.".repeat(100_000);
+    const started = performance.now();
+    const out = scrubEvent(event({ message: long, extra: { blob: "A".repeat(200_000) } }));
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(out.message).toBe(long);
+  });
+
+  it("scrubs a long run before an address, and an address with a long domain, quickly", () => {
+    const started = performance.now();
+    const out = scrubEvent(
+      event({
+        message: `${"a.".repeat(50_000)}jo@example.com and x@${"b".repeat(50_000)}`,
+      }),
+    );
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(out.message).not.toContain("jo@example.com");
+  });
+
   it("does not loop on a circular event", () => {
     const loop: Record<string, unknown> = { message: "a@example.com" };
     loop.self = loop;

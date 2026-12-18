@@ -9,7 +9,11 @@ export type TransactionEvent = Parameters<NonNullable<NodeOptions["beforeSendTra
 // breadcrumbs, URLs, tags, transaction names, extra data), and drops user, cookie and body fields
 // if anything put them there anyway. It returns a copy and leaves the event it was given alone.
 
-const EMAIL = /[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
+// Every part is bounded (local part 64, labels 63, at most 9 labels), so a very long run of letters
+// and dots with no at sign cannot make the scan quadratic. The scrubber runs on every string of
+// every event, so it must stay fast on a pasted blob or a minified line.
+const EMAIL =
+  /[A-Za-z0-9._%+-]{1,64}(?:@|%40)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}/gi;
 const SECRET_PARAMS = new Set(["code", "token"]);
 // Keys whose string value is a bare query string ("a=1&b=2", no question mark).
 const BARE_QUERY_KEYS = new Set(["query_string", "http.query", "url.query"]);
