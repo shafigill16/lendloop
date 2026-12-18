@@ -1,11 +1,7 @@
 import { clerkClient } from "@clerk/nextjs/server";
 import type { NextRequest } from "next/server";
-import {
-  checkReviewerRequest,
-  clientAddress,
-  createRateLimiter,
-  readReviewerEnv,
-} from "@/lib/reviewer-link";
+import { clientAddress, createRateLimiter } from "@/lib/rate-limit";
+import { checkReviewerRequest, readReviewerEnv } from "@/lib/reviewer-link";
 
 // The private link for reviewers: GET /api/reviewer?code=<the code>. With the right code, while the
 // link is on and has not ended, it asks Clerk for a sign-in token for the demo account and sends
@@ -19,7 +15,7 @@ import {
 // needed for the one hop to the accept page, so it lasts a minute.
 const TOKEN_SECONDS = 60;
 
-// Best effort, and kept in this copy of the route's memory (see createRateLimiter). Wrong codes
+// Best effort, and kept in this copy of the route's memory (see lib/rate-limit.ts). Wrong codes
 // count as much as right ones.
 const limiter = createRateLimiter({
   limit: 10,
