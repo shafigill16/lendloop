@@ -64,6 +64,35 @@ describe("checkReviewerRequest", () => {
       expect(check(enough, { code: enough })).toBe("ok");
     });
 
+    // The code travels in a web address, so it has to survive one unchanged. A "+" is read back as
+    // a space, and "/", "=", "%", "." and the rest are not for sure either, so a code may hold only
+    // letters, digits, hyphens and underscores (hex, or base64url). One that does not is off, even
+    // when the very same text is what was sent: it would only ever work by accident.
+    test.each([
+      ["a plus", `${"a".repeat(20)}+${"a".repeat(20)}`],
+      ["a slash", `${"a".repeat(20)}/${"a".repeat(20)}`],
+      ["an equals sign", `${"a".repeat(40)}=`],
+      ["a space inside", `${"a".repeat(20)} ${"a".repeat(20)}`],
+      ["a percent sign", `${"a".repeat(20)}%2B${"a".repeat(20)}`],
+      ["a full stop", `${"a".repeat(20)}.${"a".repeat(20)}`],
+      ["a tilde", `${"a".repeat(20)}~${"a".repeat(20)}`],
+      ["a letter with an accent", `${"a".repeat(20)}é${"a".repeat(20)}`],
+      ["a line break inside", `${"a".repeat(20)}\n${"a".repeat(20)}`],
+    ])("when the code has %s in it", (_what, code) => {
+      expect(check(code, { code })).toBe("off");
+      expect(check("b".repeat(40), { code })).toBe("off");
+    });
+
+    test.each([
+      ["hex", "0123456789abcdef".repeat(4)],
+      ["base64url, with hyphens and underscores", "Ab-_Cd12".repeat(6)],
+      ["capitals and digits", "ABCDEF0123456789".repeat(3)],
+      ["hyphens only", "-".repeat(32)],
+      ["underscores only", "_".repeat(32)],
+    ])("not when the code is %s", (_what, code) => {
+      expect(check(code, { code })).toBe("ok");
+    });
+
     // A link that cannot be read is not guessed at: it is off. That includes a date with no
     // time and a time with no zone, which would mean a different moment on each machine.
     test.each([

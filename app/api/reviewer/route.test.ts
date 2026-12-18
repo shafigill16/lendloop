@@ -42,6 +42,13 @@ function visit(code: string | null, address: string = freshAddress()) {
   return GET(new NextRequest(url, { headers: { "x-forwarded-for": address } }));
 }
 
+// A visit with the query string written out, for what searchParams.set cannot make: a parameter
+// given twice, or a "+" that was never encoded.
+function visitWith(query: string, address: string = freshAddress()) {
+  const url = new URL(`https://lendloop.test/api/reviewer?${query}`);
+  return GET(new NextRequest(url, { headers: { "x-forwarded-for": address } }));
+}
+
 const headersOf = (response: Response) => Object.fromEntries(response.headers);
 
 // Everything the route writes to the console is held back and kept, so a test can say what a log
@@ -167,6 +174,14 @@ describe("anything else", () => {
       },
     ],
     [
+      "a link whose code has a plus in it, sent exactly as it is set",
+      () => {
+        const withPlus = `${"c".repeat(20)}+${"c".repeat(20)}`;
+        vi.stubEnv("REVIEWER_LINK_CODE", withPlus);
+        return visit(withPlus);
+      },
+    ],
+    [
       "a link with no end date",
       () => {
         vi.stubEnv("REVIEWER_LINK_EXPIRES", undefined);
@@ -247,6 +262,42 @@ describe("anything else", () => {
       );
     }
     expect(seen.size).toBe(1);
+  });
+});
+
+// A parameter given twice is read as its first value, the way searchParams.get reads it. That is
+// all the route looks at: a second value neither helps a wrong first one nor spoils a right one.
+describe("a code given more than once", () => {
+  test("is read as the first one: the right code first still works", async () => {
+    const response = await visitWith(`code=${CODE}&code=${"w".repeat(40)}`);
+
+    expect(response.status).toBe(307);
+  });
+
+  test("is read as the first one: a wrong code first is refused, whatever follows it", async () => {
+    const response = await visitWith(`code=${"w".repeat(40)}&code=${CODE}`);
+
+    expect(response.status).toBe(404);
+    expect(headersOf(response)).toEqual(REFUSAL_HEADERS);
+    expect(clerk.createSignInToken).not.toHaveBeenCalled();
+  });
+});
+
+// "+" in a web address means a space once it is read back, so a code written with one in it could
+// never be sent right except by encoding it, and the link does not accept such a code at all.
+describe("a code with a plus", () => {
+  test("is refused even when it is encoded the way that makes it match", async () => {
+    const withPlus = `${"c".repeat(20)}+${"c".repeat(20)}`;
+    vi.stubEnv("REVIEWER_LINK_CODE", withPlus);
+
+    expect((await visitWith(`code=${encodeURIComponent(withPlus)}`)).status).toBe(404);
+    expect((await visitWith(`code=${withPlus}`)).status).toBe(404);
+  });
+
+  test("is read as a space when it is sent as it is, which is why the link will not take one", async () => {
+    // A code of letters only is unaffected by any of this.
+    expect((await visitWith(`code=${CODE}`)).status).toBe(307);
+    expect((await visitWith(`code=${CODE.slice(0, 20)}+${CODE.slice(21)}`)).status).toBe(404);
   });
 });
 

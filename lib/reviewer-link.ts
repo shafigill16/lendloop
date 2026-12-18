@@ -3,7 +3,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 // The private link that signs a reviewer in as the demo admin. This file holds the decisions, so
 // they can be tested without a server; app/api/reviewer/route.ts does the rest.
 //
-//   REVIEWER_LINK_CODE     a random code of 32 characters or more: the only secret in the link
+//   REVIEWER_LINK_CODE     a random code of 32 characters or more, made of letters, digits, hyphens
+//                          and underscores only (hex or base64url): the only secret in the link
 //   REVIEWER_LINK_EXPIRES  an ISO 8601 date and time with a zone, "2026-12-31T23:59:59Z": when it
 //                          ends, at most 90 days from now (a link set further out is off)
 //   REVIEWER_USER_ID       the Clerk id of the demo account the link signs in as
@@ -25,6 +26,12 @@ export type ReviewerEnv = {
 // A code shorter than this is not accepted as the link's code, so a weak one set by mistake does
 // not leave the link open to guessing.
 export const MIN_CODE_LENGTH = 32;
+
+// The code goes into a web address, so it has to come back out of one unchanged. A "+" is read as a
+// space, and "/", "=", "%", "." and the rest are not safe either, so a code may hold only letters,
+// digits, hyphens and underscores: hex, or base64url. One that does not is off. (Sent as a "+" it
+// would not match, and sent as "%2B" it would only work if everyone who used the link did so.)
+const CODE_FORMAT = /^[A-Za-z0-9_-]+$/;
 
 // Spaces and line breaks around a value pasted into a dashboard go unseen, so they are not part of it.
 const clean = (value: string | undefined): string => (value ?? "").trim();
@@ -104,6 +111,7 @@ export function checkReviewerRequest(input: {
   const endsAt = endOf(input.env.expires);
   if (
     configured.length < MIN_CODE_LENGTH ||
+    !CODE_FORMAT.test(configured) ||
     clean(input.env.userId) === "" ||
     endsAt === null ||
     // Further out than the horizon. A time that is not a date (NaN) is not, and is dealt with below.
