@@ -75,11 +75,11 @@ function mostOverdueFirst(a: Doc<"loans">, b: Doc<"loans">): number {
 }
 
 // The reminders to send on `today`, a UTC day written YYYY-MM-DD: one for each loan that is
-// approved, not back and 1 to REMINDER_MAX_DAYS (14) days past its last day, whose borrower can be emailed and has not been sent
-// today's reminder. A reminder that failed is still due, so n8n can try it again. At most what is
-// left of today's emails are returned, and the rest are counted, not listed. While notifications
-// are paused nothing is due. Null when the address of the app is not set (or is not an http or https
-// address), since a reminder would have no link to point at.
+// approved, not back and 1 to REMINDER_MAX_DAYS (14) days past its last day, whose borrower can be
+// emailed and has not been sent today's reminder. A reminder that failed is still due, so n8n can
+// try it again. At most what is left of today's emails are returned, and the rest are counted, not
+// listed. While notifications are paused nothing is due. Null when the address of the app is not
+// set (or is not an http or https address), since a reminder would have no link to point at.
 export const dueReminders = internalQuery({
   args: { today: v.string() },
   handler: async (ctx, { today }): Promise<DueReminders | null> => {
