@@ -2,6 +2,7 @@ import { internalMutation, type MutationCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { Category, Condition, LoanEventType } from "./lib/constants";
 import { addDays, todayUtc } from "./lib/dates";
+import { recipientRole } from "./lib/events";
 import { notificationKey } from "./lib/notify";
 
 // Demo data for a live deployment, made from the command line and never from the browser, so every
@@ -175,10 +176,6 @@ function eventsFor(status: Doc<"loans">["status"]): LoanEventType[] {
   }
 }
 
-// Who each event is for: the owner hears of a request, the borrower of everything the owner decides.
-// The same as events.ts, which is not imported because it queues a send.
-const forOwner = (type: LoanEventType) => type === "requested";
-
 async function findSeedUsers(ctx: MutationCtx): Promise<Doc<"users">[]> {
   // "|" sorts just below "}", so this range is every token that starts with the prefix.
   return await ctx.db
@@ -302,7 +299,9 @@ async function ensureLoans(
         type,
         loanId,
         toolId: tool._id,
-        recipientId: forOwner(type) ? tool.ownerId : borrowerId,
+        // Who is told is the rule the app itself uses (recipientRole, a pure function: importing it
+        // queues nothing), so the demo cannot drift from it.
+        recipientId: recipientRole(type) === "owner" ? tool.ownerId : borrowerId,
         status: "skipped",
         skipReason: "seed_user",
         attempts: 0,
@@ -314,7 +313,7 @@ async function ensureLoans(
 }
 
 // Adds the demo data. Running it again changes nothing but the days of the loans, which are moved to
-// today. It returns how many of each thing the demo holds, and how many of them this run made.
+// today. It returns how many listings and loans this run made (so a second run shows 0 and 0).
 export const demo = internalMutation({
   args: {},
   handler: async (ctx) => {
@@ -322,12 +321,7 @@ export const demo = internalMutation({
     const users = await ensureUsers(ctx);
     const { byName, created: toolsCreated } = await ensureTools(ctx, users);
     const loansCreated = await ensureLoans(ctx, users, byName, today);
-    return {
-      users: users.size,
-      tools: byName.size,
-      loans: LOANS.length,
-      created: { tools: toolsCreated, loans: loansCreated },
-    };
+    return { created: { tools: toolsCreated, loans: loansCreated } };
   },
 });
 
@@ -378,6 +372,9 @@ export const clear = internalMutation({
         outbox.set(row._id, row);
       }
     }
+    // This reads the whole outbox table (no index finds a loanless notice by recipient), which is
+    // fine at demo scale. If the outbox grew past Convex's per-mutation read limit, this scan is
+    // what would fail first: run clear on a small deployment, or add an index by recipient.
     for (const row of await ctx.db.query("outbox").collect()) {
       if (
         row.loanId === undefined &&

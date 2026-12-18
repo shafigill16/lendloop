@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { api, internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import { CATEGORIES, LIMITS } from "./lib/constants";
-import { addDays, daysInclusive, rangesOverlap, todayUtc } from "./lib/dates";
+import { addDays, daysBetween, daysInclusive, rangesOverlap, todayUtc } from "./lib/dates";
 import { isSeedAddress } from "./lib/notify";
 import { timelineEntries } from "./lib/timeline";
 import { initTest } from "./test.setup";
@@ -57,7 +57,7 @@ test("demo adds five neighbours, eight listings and five loans", async () => {
   const result = await t.mutation(internal.seed.demo, {});
 
   expect(await counts(t)).toMatchObject({ users: 5, tools: 8, loans: 5 });
-  expect(result).toMatchObject({ users: 5, tools: 8, loans: 5 });
+  expect(result).toEqual({ created: { tools: 8, loans: 5 } });
 });
 
 test("demo twice gives the same counts and no duplicates", async () => {
@@ -67,7 +67,7 @@ test("demo twice gives the same counts and no duplicates", async () => {
   const again = await t.mutation(internal.seed.demo, {});
   expect(await counts(t)).toEqual(first);
   // The second run created nothing new.
-  expect(again).toMatchObject({ users: 5, tools: 8, loans: 5 });
+  expect(again).toEqual({ created: { tools: 0, loans: 0 } });
 
   const all = await everything(t);
   expect(new Set(all.users.map((u) => u.tokenIdentifier)).size).toBe(5);
@@ -132,7 +132,7 @@ test("the overdue loan is 3 days past its end date today, and the other approved
   expect(current).toHaveLength(1);
 
   expect(overdue[0].endDate).toBe(addDays(TODAY, -3));
-  expect(daysInclusive(overdue[0].endDate, TODAY) - 1).toBe(3);
+  expect(daysBetween(overdue[0].endDate, TODAY)).toBe(3);
   expect(overdue[0].returnedAt).toBeUndefined();
   // The one that is out has started and has days left.
   expect(current[0].startDate <= TODAY).toBe(true);
@@ -330,6 +330,37 @@ test("clear removes the seed rows and nothing else", async () => {
   expect(after.users.every((u) => !u.tokenIdentifier.startsWith("seed|"))).toBe(
     true,
   );
+});
+
+// Documented behaviour of clear: a listing that belongs to a seed neighbour goes, and so does every
+// loan on it, even one a real person made. The person stays.
+test("clear also deletes a real user's loan on a seed listing, and keeps the user", async () => {
+  const t = initTest();
+  await t.mutation(internal.seed.demo, {});
+  const bob = await signUp(t, {
+    subject: "user_bob",
+    name: "Bob Stone",
+    givenName: "Bob",
+    email: "bob@example.com",
+  });
+  const before = await everything(t);
+  const free = before.tools.find(
+    (tool) => !before.loans.some((loan) => loan.toolId === tool._id),
+  )!;
+  const loanId = await bob.as.mutation(api.loans.request, {
+    toolId: free._id,
+    startDate: addDays(TODAY, 2),
+    endDate: addDays(TODAY, 4),
+  });
+  expect((await everything(t)).outbox.some((row) => row.loanId === loanId)).toBe(true);
+
+  await t.mutation(internal.seed.clear, {});
+
+  const after = await everything(t);
+  expect(after.loans.some((loan) => loan._id === loanId)).toBe(false);
+  expect(after.outbox.some((row) => row.loanId === loanId)).toBe(false);
+  expect(after.tools).toEqual([]);
+  expect(after.users.map((user) => user._id)).toEqual([bob.userId]);
 });
 
 test("clear also removes the automation records and a takedown notice of a seed listing", async () => {
