@@ -158,6 +158,15 @@ describe("N8nHostStack, default mode", () => {
     expect(policies).toContain('"s3:GetObject"');
     expect(policies).not.toContain("s3:List");
     expect(policies).not.toContain("s3:PutObject");
+    // The resource is the one bundle object: bucket and key, no wildcard.
+    const asset = stack.node.findChild("ServerBundle") as unknown as { assetHash: string };
+    const s3 = Object.values(template.findResources("AWS::IAM::Policy"))
+      .flatMap((p) => p.Properties.PolicyDocument.Statement as { Action: unknown; Resource: unknown }[])
+      .filter((s) => [s.Action].flat().includes("s3:GetObject"));
+    expect(s3).toHaveLength(1);
+    const parts = (s3[0].Resource as { "Fn::Join": [string, unknown[]] })["Fn::Join"][1];
+    expect(parts[parts.length - 1]).toBe(`/${asset.assetHash}.zip`);
+    expect(JSON.stringify(s3[0].Resource)).not.toContain("*");
   });
 
   it("keeps seven daily snapshots of the volumes tagged Backup=daily, not of the root volume", () => {
@@ -213,7 +222,7 @@ describe("N8nHostStack, default mode", () => {
       expect(data.BudgetType).toBe("COST");
       expect(data.TimeUnit).toBe("MONTHLY");
       expect(data.BudgetLimit.Unit).toBe("USD");
-      expect(data.FilterExpression.Tags.Key).toMatch(/Project$/);
+      expect(data.FilterExpression.Tags.Key).toBe("user:Project");
       expect(data.FilterExpression.Tags.Values).toEqual(["lendloop"]);
       const subs = b.Properties.NotificationsWithSubscribers as {
         Notification: { NotificationType: string; ComparisonOperator: string; Threshold: number };
@@ -332,6 +341,29 @@ describe("N8nHostStack, data volume", () => {
     expect(userData.indexOf("attach-volume")).toBeLessThan(userData.indexOf("echo stub provision"));
   });
 
+  it("stops before the bundle script when the volume does not attach or its device does not appear", () => {
+    const [inst] = Object.values(template.findResources("AWS::EC2::Instance"));
+    const userData = inst.Properties.UserData["Fn::Base64"]["Fn::Join"][1]
+      .map((p: unknown) => (typeof p === "string" ? p : "<token>"))
+      .join("") as string;
+    const bundleScript = userData.indexOf("echo stub provision");
+    const noAttach = userData.indexOf("did not attach");
+    const noDevice = userData.indexOf("device did not appear");
+    expect(noAttach).toBeGreaterThan(-1);
+    expect(noDevice).toBeGreaterThan(-1);
+    expect(noAttach).toBeLessThan(noDevice);
+    expect(noDevice).toBeLessThan(bundleScript);
+    // Each message is followed by a failing exit, not just printed.
+    expect(userData).toMatch(/did not attach" >&2; exit 1/);
+    expect(userData).toMatch(/device did not appear: \$DEV" >&2; exit 1/);
+    // The attach counts only in state "attached" (not "attaching"), and the device path is set once.
+    expect(userData).toContain("State=='attached'");
+    expect(userData.match(/DEV=/g)).toHaveLength(1);
+    expect(userData).toContain('[ -e "$DEV" ]');
+    // It also stays under set -e, so any other failing step stops the script too.
+    expect(userData).toContain("set -euo pipefail");
+  });
+
   it("lets the instance attach and look up only this volume", () => {
     const [volumeId] = dataVolume();
     const statements = Object.values(template.findResources("AWS::IAM::Policy")).flatMap(
@@ -360,20 +392,49 @@ describe("N8nHostStack, setup mode", () => {
     expect(rules.some((r) => r.port === 22)).toBe(false);
   });
 
-  it("refuses a setup address that is not a CIDR", () => {
-    const app = new App();
-    expect(
-      () =>
-        new N8nHostStack(app, "Bad", {
-          env: { account: DUMMY_ACCOUNT, region: "us-east-1" },
-          amiId: DUMMY_AMI,
-          setupCidr: "my house",
-          alarmEmail: ALARM_EMAIL,
-          budgetEmail: BUDGET_EMAIL,
-          bundlePath: makeBundle(),
-        }),
-    ).toThrow(/setupCidr/);
+  const withCidr = (setupCidr: string) => () =>
+    new N8nHostStack(new App(), "Cidr", {
+      env: { account: DUMMY_ACCOUNT, region: "us-east-1" },
+      amiId: DUMMY_AMI,
+      setupCidr,
+      alarmEmail: ALARM_EMAIL,
+      budgetEmail: BUDGET_EMAIL,
+      bundlePath: makeBundle(),
+    });
+
+  it.each([
+    "my house",
+    "",
+    "203.0.113.7",
+    "203.0.113.7/3", // a dropped digit from /32: it would open about an eighth of the internet
+    "203.0.113.7/0",
+    "0.0.0.0/0",
+    "10.0.0.0/8",
+    "203.0.113.0/23",
+    "999.1.1.1/32",
+    "203.0.113.256/32",
+    "203.0.113.7/33",
+    "203.0.113.7/032",
+    "01.2.3.4/32",
+    "203.0.113.7/ 32",
+    "203.0.113.7/32 ",
+    "203.0.113.7/-1",
+    "203.0.113/32",
+    "203.0.113.7.1/32",
+    "203.0.113.7/24", // host bits set
+    "203.0.113.130/25", // host bits set
+    "203.0.113.1/31", // host bit set
+  ])("refuses the setup address %j", (cidr) => {
+    expect(withCidr(cidr)).toThrow(/setupCidr/);
   });
+
+  it.each(["203.0.113.7/32", "203.0.113.0/24", "203.0.113.128/25", "203.0.113.0/30", "10.1.2.3/32"])(
+    "accepts the setup address %s",
+    (cidr) => {
+      const rules = inboundRules(build(cidr).template);
+      expect(rules).toContainEqual({ port: 443, cidr });
+    },
+  );
 });
 
 describe("infra/ami.json", () => {

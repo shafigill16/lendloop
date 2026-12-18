@@ -29,11 +29,14 @@ export const PROJECT_TAG = { key: "Project", value: "lendloop" } as const;
 export const PARAMETER_PATH = "/lendloop/n8n";
 
 export interface N8nHostStackProps extends StackProps {
-  /** The AMI id from infra/ami.json. A different id replaces the instance and deletes its database. */
+  /**
+   * The AMI id from infra/ami.json. A different id replaces the instance (the data volume, with the
+   * database on it, is kept and taken over by the new instance).
+   */
   amiId: string;
   /**
-   * Setup mode: when set, port 443 is open only to this address (for example "203.0.113.7/32")
-   * until the n8n owner account exists. When not set, port 443 is open to the world.
+   * Setup mode: when set, port 443 is open only to this address (for example "203.0.113.7/32";
+   * a single address, or a block of /24 to /32 with no host bits set) until the n8n owner account exists. When not set, port 443 is open to the world.
    */
   setupCidr?: string;
   /** Receives the alarm mails (the subscription must be confirmed by hand). */
@@ -44,7 +47,27 @@ export interface N8nHostStackProps extends StackProps {
   bundlePath: string;
 }
 
-const CIDR = /^(\d{1,3}\.){3}\d{1,3}\/(\d|[12]\d|3[0-2])$/;
+/**
+ * Setup mode is the only guard on the first visit to a fresh n8n, so the address is checked strictly:
+ * four octets of 0 to 255 (no leading zeros), a prefix from /24 to /32 (a single address or a small
+ * block, never a dropped digit such as /3), and no host bits set (so 203.0.113.7/24 is refused: the
+ * block is 203.0.113.0/24, which is probably not what was meant). 0.0.0.0/0 fails the prefix rule.
+ * Returns the problem, or undefined when the address is fine.
+ */
+export function setupCidrProblem(cidr: string): string | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(cidr);
+  if (!match) return "not an IPv4 address with a prefix";
+  const parts = match.slice(1, 6);
+  if (parts.some((p) => p !== String(Number(p)))) return "numbers must not have leading zeros";
+  const [a, b, c, d] = parts.slice(0, 4).map(Number);
+  const prefix = Number(parts[4]);
+  if ([a, b, c, d].some((o) => o > 255)) return "an octet is above 255";
+  if (prefix < 24 || prefix > 32) return "the prefix must be from /24 to /32";
+  const address = ((a << 24) | (b << 16) | (c << 8) | d) >>> 0;
+  const hostMask = prefix === 32 ? 0 : (2 ** (32 - prefix) - 1) >>> 0;
+  if ((address & hostMask) !== 0) return "host bits are set (use the first address of the block)";
+  return undefined;
+}
 const AMI_ID = /^ami-[0-9a-f]{8,17}$/;
 
 export class N8nHostStack extends Stack {
@@ -61,8 +84,11 @@ export class N8nHostStack extends Stack {
 
     const { amiId, setupCidr, alarmEmail, budgetEmail } = props;
     if (!AMI_ID.test(amiId)) throw new Error(`amiId is not an AMI id: ${amiId}`);
-    if (setupCidr !== undefined && !CIDR.test(setupCidr)) {
-      throw new Error(`setupCidr must be an IPv4 CIDR such as 203.0.113.7/32, got: ${setupCidr}`);
+    if (setupCidr !== undefined) {
+      const problem = setupCidrProblem(setupCidr);
+      if (problem) {
+        throw new Error(`setupCidr must be one address or a block of /24 to /32, such as 203.0.113.7/32: ${problem} (got: ${setupCidr})`);
+      }
     }
     if (this.region.startsWith("$") || this.region.includes("${")) {
       throw new Error("the stack needs a concrete region (the AMI id is for one region)");
@@ -176,18 +202,28 @@ export class N8nHostStack extends Stack {
       // Attach the data volume to this instance. On a replacement it is still attached to the old
       // instance for a while (until CloudFormation removes it), so retry for up to 30 minutes. The
       // Elastic IP also attaches shortly after boot, so network calls in this script retry too.
+      //
+      // A failed attach is invisible to CloudFormation: it reports success whether or not this part
+      // worked (no CreationPolicy or cfn-signal on purpose: during a replacement the old instance holds
+      // the volume until the update finishes, so waiting for a signal would deadlock). After every
+      // deploy, run the post-deploy health check from the runbook (n8n answers on /healthz).
       "TOKEN=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')",
       'INSTANCE_ID=$(curl -fsS -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)',
+      // The holder counts only in state "attached", not while it is still "attaching".
+      'holder_of() { aws ec2 describe-volumes --volume-ids "$DATA_VOLUME_ID" --query "Volumes[0].Attachments[?State==\'attached\'].InstanceId | [0]" --output text 2>/dev/null || true; }',
       "holder=none",
       "for attempt in $(seq 1 90); do",
-      '  holder=$(aws ec2 describe-volumes --volume-ids "$DATA_VOLUME_ID" --query "Volumes[0].Attachments[0].InstanceId" --output text 2>/dev/null || true)',
+      '  holder=$(holder_of)',
       '  if [ "$holder" = "$INSTANCE_ID" ]; then break; fi',
       '  aws ec2 attach-volume --volume-id "$DATA_VOLUME_ID" --instance-id "$INSTANCE_ID" --device /dev/sdf >/dev/null 2>&1 || true',
       "  sleep 20",
       "done",
-      '[ "$holder" = "$INSTANCE_ID" ] || holder=$(aws ec2 describe-volumes --volume-ids "$DATA_VOLUME_ID" --query "Volumes[0].Attachments[0].InstanceId" --output text 2>/dev/null || true)',
+      '[ "$holder" = "$INSTANCE_ID" ] || holder=$(holder_of)',
       '[ "$holder" = "$INSTANCE_ID" ] || { echo "data volume $DATA_VOLUME_ID did not attach" >&2; exit 1; }',
-      'for attempt in $(seq 1 60); do [ -e "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${DATA_VOLUME_ID//-/}" ] && break; sleep 2; done',
+      // The device is an NVMe by-id link; wait for it, and stop (before the bundle script) if it never shows.
+      'DEV="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${DATA_VOLUME_ID//-/}"',
+      'for attempt in $(seq 1 60); do [ -e "$DEV" ] && break; sleep 2; done',
+      '[ -e "$DEV" ] || { echo "data volume device did not appear: $DEV" >&2; exit 1; }',
       stripShebang(provision),
     );
 
