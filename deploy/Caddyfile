@@ -1,0 +1,22 @@
+# The only public door of the n8n host. Caddy gets and renews the certificate for this name itself, and
+# answers port 80 with the certificate check and a redirect to https: it never serves a page there.
+# scripts/check-deploy.mjs pins every rule below.
+n8n.shafigill.com {
+	encode zstd gzip
+
+	# n8n's test listeners are for the signed-in editor only: never reachable from outside.
+	@webhook_test path /webhook-test /webhook-test/*
+	respond @webhook_test 404
+
+	# The production webhooks take POST and nothing else. (Path matching ignores case, and sees the path
+	# after percent-decoding and cleaning, so the same rule holds for /WEBHOOK/ and /%77ebhook/.)
+	@webhook_not_post {
+		path /webhook /webhook/*
+		not method POST
+	}
+	header @webhook_not_post Allow POST
+	respond @webhook_not_post 405
+
+	# Everything else is n8n's own: the editor behind its login and two-factor sign-in, and /healthz.
+	reverse_proxy n8n:5678
+}

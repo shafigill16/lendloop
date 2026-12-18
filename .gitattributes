@@ -1,0 +1,4 @@
+# What runs on Linux (the n8n host and CI) keeps plain line ends in every checkout: bash reads the
+# carriage return of a Windows line end as part of the last word on the line.
+*.sh text eol=lf
+deploy/** text eol=lf

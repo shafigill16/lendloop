@@ -2,27 +2,34 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   CREDENTIAL_IDS,
   INIT_NEXT_STEPS,
+  LIVE_PARAMETER_PATH,
   SECRET_KEYS,
+  WORKFLOW_TOKENS,
+  awsParameterStore,
   convexSettings,
   convexVariableSetter,
   credentialRecords,
   initEnv,
+  liveSecretsCommand,
   newSecret,
   parseEnv,
+  parseLiveSecretsArgs,
   redact,
   renderEnv,
   renderWorkflow,
   rotate,
   rotateSigningSecrets,
   rotationSteps,
+  runLiveSecrets,
   runN8n,
   runProgram,
   withFileInContainer,
+  withSecretFile,
   workflowSettings,
 } from "./automation.mjs";
 
@@ -335,6 +342,14 @@ describe("convexVariableSetter", () => {
     convexVariableSetter([SIGN_OUT], cli)("N8N_TO_LENDLOOP_SECRET", SIGN_OUT);
 
     expect(seen()).toEqual({ argv: ["env", "set", "N8N_TO_LENDLOOP_SECRET"], stdin: SIGN_OUT });
+  });
+
+  test("with prod: true it sets the variable on the production deployment, the value still on stdin", () => {
+    const { cli, seen } = fakeConvexCli("");
+
+    convexVariableSetter([SIGN_OUT], cli, { prod: true })("N8N_TO_LENDLOOP_SECRET", SIGN_OUT);
+
+    expect(seen()).toEqual({ argv: ["env", "set", "--prod", "N8N_TO_LENDLOOP_SECRET"], stdin: SIGN_OUT });
   });
 
   test("when Convex refuses, shows what it said with the secret hidden", () => {
@@ -1213,5 +1228,927 @@ describe("the command", () => {
     const result = run("explode");
     expect(result.status).toBe(1);
     expect(result.stderr).toMatch(/unknown command/i);
+  });
+});
+
+// The tests below start a node process for each command line they stand in for, and a busy machine starts those
+// slowly.
+vi.setConfig({ testTimeout: 30_000 });
+
+// ---- live-secrets: the secrets of the n8n host, written to Parameter Store and Convex ----------
+//
+// The plan's test line says "six SecureStrings"; its interface text lists five secrets (the n8n encryption
+// key, the Postgres password, the runners token and the two signing secrets) and says the Resend key is never
+// handled here. These tests follow the interface text: five SecureStrings and three Strings.
+
+const LIVE_PATH = "/lendloop/n8n/";
+const LIVE_SECRET_NAMES = SECRET_KEYS;
+const LIVE_SETTING_NAMES = ["LENDLOOP_API_URL", "EMAIL_FROM", "OPERATOR_EMAIL"];
+const LIVE_ALL = [...LIVE_SECRET_NAMES, ...LIVE_SETTING_NAMES];
+const SIGNING_NAMES = ["LENDLOOP_TO_N8N_SECRET", "N8N_TO_LENDLOOP_SECRET"];
+
+const LIVE_FLAGS = [
+  ["--profile", "test-profile"],
+  ["--region", "us-east-1"],
+  ["--operator-email", "operator@lendloop.test"],
+  ["--email-from", "LendLoop <notifications@lendloop.test>"],
+  ["--convex-site-url", "https://example-deployment-123.convex.site"],
+];
+const flagList = (pairs = LIVE_FLAGS) => pairs.flat();
+const without = (flag) => LIVE_FLAGS.filter(([name]) => name !== flag);
+const withValue = (flag, value) => LIVE_FLAGS.map(([name, was]) => [name, name === flag ? value : was]);
+const LIVE_SETTINGS = {
+  profile: "test-profile",
+  region: "us-east-1",
+  operatorEmail: "operator@lendloop.test",
+  emailFrom: "LendLoop <notifications@lendloop.test>",
+  convexSiteUrl: "https://example-deployment-123.convex.site",
+};
+
+// Made-up secrets, one after the other, each 64 lowercase hex digits and none alike.
+const secretSequence = () => {
+  const pairs = ["a1", "b2", "c3", "d4", "e5", "f6", "a7", "b8"];
+  let next = 0;
+  return () => hex(pairs[next++ % pairs.length]);
+};
+
+describe("parseLiveSecretsArgs", () => {
+  test("reads the flags it is given", () => {
+    expect(parseLiveSecretsArgs(flagList())).toEqual({ ...LIVE_SETTINGS, rotateSigning: false });
+  });
+
+  test("reads --flag=value as well", () => {
+    const args = LIVE_FLAGS.map(([name, value]) => `${name}=${value}`);
+    expect(parseLiveSecretsArgs(args)).toEqual({ ...LIVE_SETTINGS, rotateSigning: false });
+  });
+
+  test("takes the slashes off the end of the Convex site address", () => {
+    for (const given of ["https://x-1.convex.site/", "https://x-1.convex.site///"]) {
+      expect(parseLiveSecretsArgs(flagList(withValue("--convex-site-url", given))).convexSiteUrl).toBe(
+        "https://x-1.convex.site",
+      );
+    }
+  });
+
+  test.each(LIVE_FLAGS.map(([name]) => name))("a missing %s is named", (flag) => {
+    expect(() => parseLiveSecretsArgs(flagList(without(flag)))).toThrow(new RegExp(`missing ${flag}`));
+  });
+
+  test("a flag with no value after it", () => {
+    expect(() => parseLiveSecretsArgs(["--profile"])).toThrow(/--profile.*value/);
+    expect(() => parseLiveSecretsArgs(["--profile", "--region", "us-east-1"])).toThrow(/--profile.*value/);
+  });
+
+  test("a flag it does not know, and a stray word", () => {
+    expect(() => parseLiveSecretsArgs([...flagList(), "--force"])).toThrow(/unknown option --force/);
+    expect(() => parseLiveSecretsArgs([...flagList(), "extra"])).toThrow(/unexpected argument/);
+  });
+
+  test("a flag given twice", () => {
+    expect(() => parseLiveSecretsArgs([...flagList(), "--region", "eu-west-1"])).toThrow(/--region.*twice/);
+  });
+
+  test.each([
+    ["--region", "us east 1"],
+    ["--region", "mars"],
+    ["--region", ""],
+    ["--profile", ""],
+    ["--profile", "a b"],
+    ["--profile", "p\nq"],
+    ["--operator-email", "not-an-address"],
+    ["--operator-email", 'a"b@lendloop.test'],
+    ["--operator-email", "a b@lendloop.test"],
+    ["--operator-email", "a'b@lendloop.test"],
+    ["--operator-email", "a@lendloop.test\n"],
+    ["--email-from", 'Lend"Loop <a@lendloop.test>'],
+    ["--email-from", "Lend\\Loop <a@lendloop.test>"],
+    ["--email-from", "Lend'Loop <a@lendloop.test>"],
+    ["--email-from", "Lend\nLoop <a@lendloop.test>"],
+    ["--email-from", "Lend\tLoop <a@lendloop.test>"],
+    ["--email-from", "no address in this one"],
+    ["--email-from", "Léndloop <a@lendloop.test>"],
+    ["--operator-email", "ünï@lendloop.test"],
+    ["--convex-site-url", "http://x-1.convex.site"],
+    ["--convex-site-url", "https://x-1.convex.site/path"],
+    ["--convex-site-url", "https://x-1.convex.site?a=1"],
+    ["--convex-site-url", "https://x-1.convex.site#top"],
+    ["--convex-site-url", "https://user:pw@x-1.convex.site"],
+    ["--convex-site-url", "not a url"],
+  ])("refuses %s %j, naming the flag and never showing the value", (flag, value) => {
+    let error;
+    try {
+      parseLiveSecretsArgs(flagList(withValue(flag, value)));
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error, `${flag} ${JSON.stringify(value)} was accepted`).toBeInstanceOf(Error);
+    expect(error.message).toContain(flag);
+    if (value.trim() !== "") expect(error.message).not.toContain(value.trim());
+  });
+
+  describe("--rotate-signing", () => {
+    const base = [
+      ["--profile", "test-profile"],
+      ["--region", "us-east-1"],
+    ];
+
+    test("needs only the profile and the region", () => {
+      expect(parseLiveSecretsArgs([...flagList(base), "--rotate-signing"])).toEqual({
+        profile: "test-profile",
+        region: "us-east-1",
+        operatorEmail: undefined,
+        emailFrom: undefined,
+        convexSiteUrl: undefined,
+        rotateSigning: true,
+      });
+    });
+
+    test.each(["--operator-email", "--email-from", "--convex-site-url"])("refuses %s, which it would not touch", (flag) => {
+      const value = LIVE_FLAGS.find(([name]) => name === flag)[1];
+      expect(() => parseLiveSecretsArgs([...flagList(base), flag, value, "--rotate-signing"])).toThrow(
+        new RegExp(`--rotate-signing.*${flag}`),
+      );
+    });
+
+    test("still needs the profile and the region", () => {
+      expect(() => parseLiveSecretsArgs(["--rotate-signing"])).toThrow(/missing --profile/);
+    });
+  });
+});
+
+// A stand-in for Parameter Store and Convex that remembers every call. `existing` are the names that are
+// already in Parameter Store (their value is "old-<name>").
+function fakeLive({ existing = [], failPut, failConvex } = {}) {
+  const store = new Map(existing.map((name) => [name, `old-${name}`]));
+  const calls = [];
+  const convex = new Map();
+  const convexCalls = [];
+  const ssm = {
+    listNames(prefix) {
+      calls.push(["list", prefix]);
+      return [...store.keys()].filter((name) => name.startsWith(prefix));
+    },
+    put({ name, value, type, overwrite }) {
+      calls.push(["put", name, type, overwrite]);
+      if (failPut?.(name)) throw new Error(`put of ${name} failed`);
+      if (store.has(name) && !overwrite) throw new Error("ParameterAlreadyExists");
+      store.set(name, value);
+    },
+  };
+  const setConvexVariable = (name, value) => {
+    convexCalls.push(name);
+    if (failConvex?.(name)) throw new Error(`convex refused ${name}`);
+    convex.set(name, value);
+  };
+  return { ssm, store, calls, setConvexVariable, convex, convexCalls };
+}
+
+function runLive({ rotateSigning = false, settings = LIVE_SETTINGS, ...fakeOptions } = {}) {
+  const fake = fakeLive(fakeOptions);
+  const lines = [];
+  const hidden = [];
+  let error;
+  try {
+    runLiveSecrets({
+      settings,
+      rotateSigning,
+      ssm: fake.ssm,
+      setConvexVariable: fake.setConvexVariable,
+      generate: secretSequence(),
+      log: (line) => lines.push(line),
+      hidden,
+    });
+  } catch (caught) {
+    error = caught;
+  }
+  return { ...fake, lines, error, hidden };
+}
+
+const puts = (calls) => calls.filter(([what]) => what === "put");
+const at = (name) => `${LIVE_PATH}${name}`;
+
+describe("runLiveSecrets", () => {
+  test("uses the path the instance role may read", () => {
+    expect(LIVE_PARAMETER_PATH).toBe(LIVE_PATH);
+  });
+
+  test("the three plain settings are the three placeholders of the workflows", () => {
+    expect(WORKFLOW_TOKENS).toEqual(LIVE_SETTING_NAMES);
+  });
+
+  test("creates the five secrets as SecureStrings and the three settings as Strings, and overwrites nothing", () => {
+    const { error, calls } = runLive();
+
+    expect(error).toBeUndefined();
+    const written = puts(calls);
+    expect(written.filter(([, , type]) => type === "SecureString").map(([, name]) => name).sort()).toEqual(
+      LIVE_SECRET_NAMES.map(at).sort(),
+    );
+    expect(written.filter(([, , type]) => type === "String").map(([, name]) => name).sort()).toEqual(
+      LIVE_SETTING_NAMES.map(at).sort(),
+    );
+    expect(written).toHaveLength(8);
+    expect(written.every(([, , , overwrite]) => overwrite === false)).toBe(true);
+  });
+
+  test("writes the secrets in the order of SECRET_KEYS, the encryption key among the first", () => {
+    const { calls } = runLive();
+    expect(puts(calls).map(([, name]) => name)).toEqual([...LIVE_SECRET_NAMES, ...LIVE_SETTING_NAMES].map(at));
+  });
+
+  test("the secrets are made up here: 64 lowercase hex digits each, none alike", () => {
+    const { store } = runLive();
+    const values = LIVE_SECRET_NAMES.map((name) => store.get(at(name)));
+    for (const value of values) expect(value).toMatch(/^[0-9a-f]{64}$/);
+    expect(new Set(values).size).toBe(LIVE_SECRET_NAMES.length);
+  });
+
+  test("with the real generator the secrets are different on each run", () => {
+    const first = fakeLive();
+    const second = fakeLive();
+    for (const fake of [first, second]) {
+      runLiveSecrets({
+        settings: LIVE_SETTINGS,
+        ssm: fake.ssm,
+        setConvexVariable: fake.setConvexVariable,
+        log: () => {},
+        hidden: [],
+      });
+    }
+    for (const name of LIVE_SECRET_NAMES) expect(first.store.get(at(name))).not.toBe(second.store.get(at(name)));
+  });
+
+  test("the three settings hold what was given", () => {
+    const { store } = runLive();
+    expect(store.get(at("OPERATOR_EMAIL"))).toBe(LIVE_SETTINGS.operatorEmail);
+    expect(store.get(at("EMAIL_FROM"))).toBe(LIVE_SETTINGS.emailFrom);
+    expect(store.get(at("LENDLOOP_API_URL"))).toBe(LIVE_SETTINGS.convexSiteUrl);
+  });
+
+  test("sets the two signing secrets on Convex: the same two values that are in Parameter Store", () => {
+    const { store, convex, convexCalls } = runLive();
+
+    expect([...convex.keys()].sort()).toEqual([...SIGNING_NAMES].sort());
+    for (const name of SIGNING_NAMES) {
+      expect(convex.get(name)).toBe(store.get(at(name)));
+      expect(convex.get(name)).toMatch(/^[0-9a-f]{64}$/);
+    }
+    // The secret n8n signs with first, so Convex can accept n8n's calls before it sends any of its own.
+    expect(convexCalls).toEqual(["N8N_TO_LENDLOOP_SECRET", "LENDLOOP_TO_N8N_SECRET"]);
+  });
+
+  test("the two signing secrets are not the n8n key, the database password or the runners token", () => {
+    const { store, convex } = runLive();
+    const others = ["POSTGRES_PASSWORD", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN"].map((name) => store.get(at(name)));
+    for (const value of convex.values()) expect(others).not.toContain(value);
+  });
+
+  test("touches Convex only after Parameter Store holds all eight", () => {
+    const order = [];
+    const fake = fakeLive();
+    const ssm = { ...fake.ssm, put: (args) => (order.push("aws"), fake.ssm.put(args)) };
+    runLiveSecrets({
+      settings: LIVE_SETTINGS,
+      ssm,
+      setConvexVariable: (name, value) => (order.push("convex"), fake.setConvexVariable(name, value)),
+      generate: secretSequence(),
+      log: () => {},
+      hidden: [],
+    });
+    expect(order).toEqual([...Array(8).fill("aws"), "convex", "convex"]);
+  });
+
+  test("looks for what is already there under the path before it writes anything", () => {
+    const { calls } = runLive();
+    expect(calls[0]).toEqual(["list", LIVE_PATH]);
+  });
+
+  test("prints the names it wrote and never a value, not even a setting", () => {
+    const { lines, store, hidden } = runLive();
+    const said = lines.join("\n");
+
+    for (const name of LIVE_ALL) expect(said).toContain(name);
+    expect(said).toContain("Convex");
+    for (const value of store.values()) expect(said).not.toContain(value);
+    expect(said).not.toMatch(/[0-9a-f]{32}/);
+    expect(said).not.toContain("lendloop.test");
+    expect(said).not.toContain("convex.site");
+    // The secrets are handed over to be hidden from anything the command lines print.
+    for (const name of LIVE_SECRET_NAMES) expect(hidden).toContain(store.get(at(name)));
+  });
+
+  describe("an existing parameter is never replaced", () => {
+    test.each(LIVE_ALL)("with %s already there nothing is written and nothing is sent", (name) => {
+      const { error, calls, store, convexCalls } = runLive({ existing: [at(name)] });
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error.message).toContain(name);
+      expect(error.message).toMatch(/nothing was written/i);
+      expect(error.message).toContain("--rotate-signing");
+      expect(puts(calls)).toEqual([]);
+      expect(convexCalls).toEqual([]);
+      expect(store.get(at(name))).toBe(`old-${at(name)}`);
+    });
+
+    test("says how to start again when an earlier run stopped half way", () => {
+      const { error } = runLive({ existing: [at("POSTGRES_PASSWORD"), at("N8N_ENCRYPTION_KEY")] });
+      expect(error.message).toContain("POSTGRES_PASSWORD");
+      expect(error.message).toContain("N8N_ENCRYPTION_KEY");
+      expect(error.message).toMatch(/delete-parameter/);
+    });
+
+    test("a parameter under another path is none of its business", () => {
+      const fake = fakeLive({ existing: ["/other/n8n/POSTGRES_PASSWORD"] });
+      runLiveSecrets({
+        settings: LIVE_SETTINGS,
+        ssm: fake.ssm,
+        setConvexVariable: fake.setConvexVariable,
+        generate: secretSequence(),
+        log: () => {},
+        hidden: [],
+      });
+      expect(fake.store.get("/other/n8n/POSTGRES_PASSWORD")).toBe("old-/other/n8n/POSTGRES_PASSWORD");
+      expect(puts(fake.calls)).toHaveLength(8);
+    });
+  });
+
+  describe("when something fails half way", () => {
+    test("Parameter Store: says what was made and what failed, sends nothing to Convex, shows no secret", () => {
+      const { error, convexCalls, store } = runLive({ failPut: (name) => name.endsWith("N8N_RUNNERS_AUTH_TOKEN") });
+
+      expect(error.message).toContain("N8N_RUNNERS_AUTH_TOKEN");
+      expect(error.message).toContain("POSTGRES_PASSWORD");
+      expect(error.message).toContain("N8N_ENCRYPTION_KEY");
+      expect(error.message).toMatch(/delete-parameter/);
+      expect(convexCalls).toEqual([]);
+      for (const value of store.values()) expect(error.message).not.toContain(value);
+    });
+
+    test("Convex: says that Parameter Store is written and Convex is not, and what to do", () => {
+      const { error, store } = runLive({ failConvex: (name) => name === "N8N_TO_LENDLOOP_SECRET" });
+
+      expect(error.message).toContain("convex refused N8N_TO_LENDLOOP_SECRET");
+      expect(error.message).toMatch(/Parameter Store is written/i);
+      expect(error.message).toContain("--rotate-signing");
+      for (const value of store.values()) expect(error.message).not.toContain(value);
+    });
+
+    test("Convex fails on the second variable: says so", () => {
+      const { error, convex } = runLive({ failConvex: (name) => name === "LENDLOOP_TO_N8N_SECRET" });
+      expect(error.message).toContain("convex refused LENDLOOP_TO_N8N_SECRET");
+      expect([...convex.keys()]).toEqual(["N8N_TO_LENDLOOP_SECRET"]);
+    });
+  });
+
+  describe("--rotate-signing", () => {
+    test("replaces only the two signing secrets, as overwrites, and puts the same two values on Convex", () => {
+      const { error, calls, store, convex } = runLive({ rotateSigning: true, existing: LIVE_ALL.map(at) });
+
+      expect(error).toBeUndefined();
+      const written = puts(calls);
+      expect(written.map(([, name]) => name).sort()).toEqual(SIGNING_NAMES.map(at).sort());
+      expect(written.every(([, , type, overwrite]) => type === "SecureString" && overwrite === true)).toBe(true);
+      for (const name of LIVE_ALL.filter((one) => !SIGNING_NAMES.includes(one))) {
+        expect(store.get(at(name))).toBe(`old-${at(name)}`);
+      }
+      for (const name of SIGNING_NAMES) {
+        expect(store.get(at(name))).toMatch(/^[0-9a-f]{64}$/);
+        expect(convex.get(name)).toBe(store.get(at(name)));
+      }
+      expect([...convex.keys()].sort()).toEqual([...SIGNING_NAMES].sort());
+    });
+
+    test("sets Convex in the same order as the first run", () => {
+      const { convexCalls } = runLive({ rotateSigning: true, existing: LIVE_ALL.map(at) });
+      expect(convexCalls).toEqual(["N8N_TO_LENDLOOP_SECRET", "LENDLOOP_TO_N8N_SECRET"]);
+    });
+
+    test("needs no settings, and ignores any it was given", () => {
+      const { error, calls } = runLive({
+        rotateSigning: true,
+        existing: LIVE_ALL.map(at),
+        settings: { profile: "p", region: "us-east-1" },
+      });
+      expect(error).toBeUndefined();
+      expect(puts(calls)).toHaveLength(2);
+    });
+
+    test.each(LIVE_ALL)("refuses when %s is missing, and writes nothing", (missing) => {
+      const { error, calls, convexCalls } = runLive({
+        rotateSigning: true,
+        existing: LIVE_ALL.filter((name) => name !== missing).map(at),
+      });
+
+      expect(error.message).toContain(missing);
+      expect(error.message).toMatch(/without --rotate-signing/);
+      expect(puts(calls)).toEqual([]);
+      expect(convexCalls).toEqual([]);
+    });
+
+    test("on an account with nothing yet, refuses and creates nothing", () => {
+      const { error, calls } = runLive({ rotateSigning: true });
+      expect(error.message).toMatch(/without --rotate-signing/);
+      expect(puts(calls)).toEqual([]);
+    });
+
+    test("prints the two names, no value, and says n8n still holds the old ones", () => {
+      const { lines, store } = runLive({ rotateSigning: true, existing: LIVE_ALL.map(at) });
+      const said = lines.join("\n");
+
+      for (const name of SIGNING_NAMES) expect(said).toContain(name);
+      for (const name of LIVE_ALL.filter((one) => !SIGNING_NAMES.includes(one))) expect(said).not.toContain(name);
+      for (const value of store.values()) expect(said).not.toContain(value);
+      expect(said).toMatch(/n8n/);
+    });
+
+    test("when Convex fails, says to run it again", () => {
+      const { error } = runLive({ rotateSigning: true, existing: LIVE_ALL.map(at), failConvex: () => true });
+      expect(error.message).toMatch(/Parameter Store is written/i);
+      expect(error.message).toMatch(/--rotate-signing again/);
+    });
+  });
+});
+
+// A stand-in for the AWS command line, run by node. It remembers every call (the arguments, the environment
+// that matters, and the content and mode of any file named in a file:// argument at the moment of the call)
+// and keeps a small Parameter Store of its own. FAKE_AWS_FAIL makes calls fail, echoing the value, which the
+// real one does not do: it is there to show that this script would hide it all the same. "put" fails only
+// the put-parameter calls.
+function fakeAwsCli(dir) {
+  const cli = path.join(dir, "fake-aws.mjs");
+  const calls = path.join(dir, "aws-calls.jsonl");
+  const storeFile = path.join(dir, "aws-store.json");
+  writeFileSync(storeFile, "{}");
+  const source = [
+    'import { appendFileSync, readFileSync, statSync, writeFileSync } from "node:fs";',
+    'import path from "node:path";',
+    "const argv = process.argv.slice(2);",
+    "const flag = (name) => { const i = argv.indexOf(name); return i === -1 ? undefined : argv[i + 1]; };",
+    `const storeFile = ${JSON.stringify(storeFile)};`,
+    "const store = JSON.parse(readFileSync(storeFile, 'utf8'));",
+    "const record = { argv, pager: process.env.AWS_PAGER, files: {} };",
+    "for (const arg of argv) {",
+    "  if (arg.startsWith('file://')) {",
+    "    const file = arg.slice('file://'.length);",
+    "    record.files[file] = { content: readFileSync(file, 'utf8'), mode: statSync(file).mode & 0o777, dirMode: statSync(path.dirname(file)).mode & 0o777 };",
+    "  }",
+    "}",
+    `appendFileSync(${JSON.stringify(calls)}, JSON.stringify(record) + '\\n');`,
+    "const valueOf = () => { const arg = flag('--value'); return arg && arg.startsWith('file://') ? record.files[arg.slice('file://'.length)].content : arg; };",
+    "const failing = process.env.FAKE_AWS_FAIL && (process.env.FAKE_AWS_FAIL !== 'put' || argv[1] === 'put-parameter');",
+    "if (failing) { console.error('An error occurred (AccessDenied) when calling the operation, value was ' + valueOf()); process.exit(254); }",
+    "if (argv[0] === 'ssm' && argv[1] === 'describe-parameters') {",
+    "  const prefix = (flag('--parameter-filters') || '').match(/Values=([^,]+)/)?.[1] ?? '';",
+    "  console.log(JSON.stringify(Object.keys(store).filter((name) => name.startsWith(prefix))));",
+    "  process.exit(0);",
+    "}",
+    "if (argv[0] === 'ssm' && argv[1] === 'put-parameter') {",
+    "  const name = flag('--name');",
+    "  if (store[name] !== undefined && !argv.includes('--overwrite')) {",
+    "    console.error('An error occurred (ParameterAlreadyExists) when calling the PutParameter operation: it exists, new value ' + valueOf());",
+    "    process.exit(254);",
+    "  }",
+    "  store[name] = { value: valueOf(), type: flag('--type'), tags: flag('--tags') ?? null };",
+    "  writeFileSync(storeFile, JSON.stringify(store));",
+    "  console.log(JSON.stringify({ Version: 1, Tier: 'Standard' }));",
+    "  process.exit(0);",
+    "}",
+    "console.error('fake aws: no such command ' + argv.join(' '));",
+    "process.exit(2);",
+  ].join("\n");
+  writeFileSync(cli, source);
+  return {
+    cli,
+    calls: () =>
+      readFileSync(calls, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+    store: () => JSON.parse(readFileSync(storeFile, "utf8")),
+    seed: (entries) => writeFileSync(storeFile, JSON.stringify(entries)),
+  };
+}
+
+// A stand-in for the Convex command line that keeps every call: the arguments and what came in on stdin.
+function fakeConvexRecorder(dir, { failOn } = {}) {
+  const cli = path.join(dir, "fake-convex-recorder.mjs");
+  const calls = path.join(dir, "convex-calls.jsonl");
+  writeFileSync(
+    cli,
+    [
+      'import { appendFileSync, readFileSync } from "node:fs";',
+      "const stdin = readFileSync(0, 'utf8');",
+      `appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ argv: process.argv.slice(2), stdin }) + '\\n');`,
+      failOn ? `if (process.argv.includes(${JSON.stringify(failOn)})) { console.error('rejected ' + stdin); process.exit(1); }` : "",
+    ].join("\n"),
+  );
+  return {
+    cli,
+    calls: () =>
+      existsSync(calls)
+        ? readFileSync(calls, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line))
+        : [],
+  };
+}
+
+const leftoverSecretFolders = () => readdirSync(tmpdir()).filter((name) => name.startsWith("lendloop-ssm-")).sort();
+
+describe("awsParameterStore", () => {
+  let dir;
+  let aws;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "lendloop-aws-"));
+    aws = fakeAwsCli(dir);
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    delete process.env.FAKE_AWS_FAIL;
+  });
+
+  const store = (options = {}) =>
+    awsParameterStore({ profile: "test-profile", region: "us-east-1", command: process.execPath, commandArgs: [aws.cli], ...options });
+
+  describe("put", () => {
+    test("the value is in a file the command line points at, and never on the command line", () => {
+      const before = leftoverSecretFolders();
+
+      store().put({ name: at("N8N_ENCRYPTION_KEY"), value: SIGN_IN, type: "SecureString", overwrite: false });
+
+      const [call] = aws.calls();
+      expect(JSON.stringify(call.argv)).not.toContain(SIGN_IN);
+      const valueArg = call.argv[call.argv.indexOf("--value") + 1];
+      expect(valueArg).toMatch(/^file:\/\//);
+      const [file] = Object.keys(call.files);
+      expect(valueArg).toBe(`file://${file}`);
+      expect(call.files[file].content).toBe(SIGN_IN);
+      expect(existsSync(file)).toBe(false);
+      expect(existsSync(path.dirname(file))).toBe(false);
+      expect(leftoverSecretFolders()).toEqual(before);
+    });
+
+    test.skipIf(process.platform === "win32")("the file is private to the user while it exists", () => {
+      store().put({ name: at("N8N_ENCRYPTION_KEY"), value: SIGN_IN, type: "SecureString", overwrite: false });
+
+      const [call] = aws.calls();
+      const [file] = Object.keys(call.files);
+      expect(call.files[file].mode).toBe(0o600);
+      expect(call.files[file].dirMode).toBe(0o700);
+    });
+
+    test("the file lives in the system's temp folder and not in the project", () => {
+      store().put({ name: at("N8N_ENCRYPTION_KEY"), value: SIGN_IN, type: "SecureString", overwrite: false });
+      const [file] = Object.keys(aws.calls()[0].files);
+      expect(path.resolve(file).startsWith(path.resolve(tmpdir()))).toBe(true);
+    });
+
+    test("creates a parameter: type, no overwrite, the Project tag, and the profile and region", () => {
+      store().put({ name: at("N8N_ENCRYPTION_KEY"), value: SIGN_IN, type: "SecureString", overwrite: false });
+
+      const { argv } = aws.calls()[0];
+      expect(argv.slice(0, 2)).toEqual(["ssm", "put-parameter"]);
+      expect(argv[argv.indexOf("--name") + 1]).toBe(at("N8N_ENCRYPTION_KEY"));
+      expect(argv[argv.indexOf("--type") + 1]).toBe("SecureString");
+      expect(argv).toContain("--no-overwrite");
+      expect(argv).not.toContain("--overwrite");
+      expect(argv[argv.indexOf("--tags") + 1]).toBe("Key=Project,Value=lendloop");
+      expect(argv[argv.indexOf("--profile") + 1]).toBe("test-profile");
+      expect(argv[argv.indexOf("--region") + 1]).toBe("us-east-1");
+      expect(aws.store()[at("N8N_ENCRYPTION_KEY")]).toMatchObject({ value: SIGN_IN, type: "SecureString" });
+    });
+
+    test("replaces a parameter when told to, with no tags (AWS refuses tags on a replacement)", () => {
+      aws.seed({ [at("LENDLOOP_TO_N8N_SECRET")]: { value: "old", type: "SecureString" } });
+
+      store().put({ name: at("LENDLOOP_TO_N8N_SECRET"), value: SIGN_OUT, type: "SecureString", overwrite: true });
+
+      const { argv } = aws.calls()[0];
+      expect(argv).toContain("--overwrite");
+      expect(argv).not.toContain("--no-overwrite");
+      expect(argv).not.toContain("--tags");
+      expect(aws.store()[at("LENDLOOP_TO_N8N_SECRET")].value).toBe(SIGN_OUT);
+    });
+
+    test("a plain setting is a String, and its value is not on the command line either", () => {
+      store().put({ name: at("OPERATOR_EMAIL"), value: "operator@lendloop.test", type: "String", overwrite: false });
+
+      const { argv } = aws.calls()[0];
+      expect(JSON.stringify(argv)).not.toContain("operator@lendloop.test");
+      expect(argv[argv.indexOf("--type") + 1]).toBe("String");
+    });
+
+    test("keeps the pager off", () => {
+      store().put({ name: at("OPERATOR_EMAIL"), value: "x@lendloop.test", type: "String", overwrite: false });
+      expect(aws.calls()[0].pager).toBe("");
+    });
+
+    test("when AWS refuses, the error holds no value and the file is gone all the same", () => {
+      aws.seed({ [at("N8N_ENCRYPTION_KEY")]: { value: "old", type: "SecureString" } });
+      const before = leftoverSecretFolders();
+      let error;
+      try {
+        store().put({ name: at("N8N_ENCRYPTION_KEY"), value: SIGN_IN, type: "SecureString", overwrite: false });
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect(error.message).toContain("ParameterAlreadyExists");
+      expect(error.message).toContain("***");
+      expect(error.message).not.toContain(SIGN_IN);
+      const [file] = Object.keys(aws.calls()[0].files);
+      expect(existsSync(file)).toBe(false);
+      expect(leftoverSecretFolders()).toEqual(before);
+    });
+
+    test("hides every secret it was told to hide, not only the one it is writing", () => {
+      process.env.FAKE_AWS_FAIL = "put";
+      let error;
+      try {
+        store({ secrets: [SIGN_OUT] }).put({ name: at("OPERATOR_EMAIL"), value: SIGN_IN, type: "String", overwrite: false });
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error.message).toContain("AccessDenied");
+      expect(error.message).not.toContain(SIGN_IN);
+      expect(error.message).not.toContain(SIGN_OUT);
+    });
+
+    test("says so when the AWS command line is not there", () => {
+      expect(() =>
+        awsParameterStore({ profile: "p", region: "us-east-1", command: "lendloop-no-such-aws" }).put({
+          name: at("A"),
+          value: "v",
+          type: "String",
+          overwrite: false,
+        }),
+      ).toThrow(/could not run lendloop-no-such-aws/);
+    });
+  });
+
+  describe("listNames", () => {
+    test("asks for the names that begin with the path, with the profile and the region, and returns them", () => {
+      aws.seed({ [at("A")]: { value: "x" }, [at("B")]: { value: "y" }, "/other/C": { value: "z" } });
+
+      const names = store().listNames(LIVE_PATH);
+
+      expect(names.sort()).toEqual([at("A"), at("B")]);
+      const { argv } = aws.calls()[0];
+      expect(argv.slice(0, 2)).toEqual(["ssm", "describe-parameters"]);
+      expect(argv[argv.indexOf("--parameter-filters") + 1]).toBe(`Key=Name,Option=BeginsWith,Values=${LIVE_PATH}`);
+      expect(argv[argv.indexOf("--profile") + 1]).toBe("test-profile");
+      expect(argv[argv.indexOf("--region") + 1]).toBe("us-east-1");
+      // Only names are asked for: no value is ever read back.
+      expect(argv).not.toContain("--with-decryption");
+      expect(argv.join(" ")).not.toMatch(/get-parameter/);
+    });
+
+    test("an empty store gives an empty list", () => {
+      expect(store().listNames(LIVE_PATH)).toEqual([]);
+    });
+
+    test("an answer that is not a list of names is an error, not an empty list", () => {
+      writeFileSync(aws.cli, "console.log(JSON.stringify({ Parameters: [] }));\n");
+      expect(() => store().listNames(LIVE_PATH)).toThrow(/names/);
+    });
+
+    test("AWS failing is an error, never read as nothing being there", () => {
+      process.env.FAKE_AWS_FAIL = "1";
+      expect(() => store().listNames(LIVE_PATH)).toThrow(/AccessDenied/);
+    });
+  });
+});
+
+describe("withSecretFile", () => {
+  test("gives the work a file that holds the value, and removes it afterwards, with what the work returned", () => {
+    let seen;
+    const result = withSecretFile(SIGN_IN, (file) => {
+      seen = { file, content: readFileSync(file, "utf8") };
+      return "done";
+    });
+
+    expect(result).toBe("done");
+    expect(seen.content).toBe(SIGN_IN);
+    expect(existsSync(seen.file)).toBe(false);
+    expect(existsSync(path.dirname(seen.file))).toBe(false);
+  });
+
+  test("removes it when the work throws, and passes the error on", () => {
+    let file;
+    expect(() =>
+      withSecretFile(SIGN_IN, (made) => {
+        file = made;
+        throw new Error("the command failed");
+      }),
+    ).toThrow("the command failed");
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(path.dirname(file))).toBe(false);
+  });
+
+  test("writes the value as it is, with no line end added", () => {
+    withSecretFile("abc", (file) => {
+      expect(readFileSync(file)).toEqual(Buffer.from("abc"));
+    });
+  });
+
+  test("removes the file even when the program exits while it exists", () => {
+    const script =
+      `import { withSecretFile } from ${JSON.stringify(pathToFileURL(SCRIPT).href)};\n` +
+      `withSecretFile("v", (file) => { console.log(file); process.exit(3); });`;
+
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+
+    expect(result.status).toBe(3);
+    const file = result.stdout.trim();
+    expect(path.basename(path.dirname(file))).toMatch(/^lendloop-ssm-/);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(path.dirname(file))).toBe(false);
+  });
+});
+
+describe("liveSecretsCommand, with stand-ins for the AWS and Convex command lines", () => {
+  let dir;
+  let aws;
+  let convex;
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "lendloop-live-"));
+    aws = fakeAwsCli(dir);
+    convex = fakeConvexRecorder(dir);
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    delete process.env.FAKE_AWS_FAIL;
+  });
+
+  // The eight parameters are there already, as a first run leaves them (each value is "old-" and its name).
+  const seedAll = () =>
+    aws.seed(
+      Object.fromEntries(
+        LIVE_ALL.map((name) => [
+          at(name),
+          { value: `old-${name}`, type: LIVE_SECRET_NAMES.includes(name) ? "SecureString" : "String" },
+        ]),
+      ),
+    );
+
+  const deps = (lines, { convexCli = convex.cli } = {}) => ({
+    makeSsm: ({ profile, region }, hidden) =>
+      awsParameterStore({ profile, region, command: process.execPath, commandArgs: [aws.cli], secrets: hidden }),
+    makeConvexSetter: (hidden) => convexVariableSetter(hidden, convexCli, { prod: true }),
+    log: (line) => lines.push(line),
+  });
+
+  test("a first run: eight parameters, two Convex variables, and no secret in any argument, any output or any file left behind", () => {
+    const lines = [];
+    const before = leftoverSecretFolders();
+
+    liveSecretsCommand(flagList(), deps(lines));
+
+    const stored = aws.store();
+    expect(Object.keys(stored).sort()).toEqual(LIVE_ALL.map(at).sort());
+    const secrets = LIVE_SECRET_NAMES.map((name) => stored[at(name)].value);
+    for (const secret of secrets) expect(secret).toMatch(/^[0-9a-f]{64}$/);
+    for (const name of LIVE_SECRET_NAMES) expect(stored[at(name)].type).toBe("SecureString");
+    for (const name of LIVE_SETTING_NAMES) expect(stored[at(name)].type).toBe("String");
+
+    const awsCalls = aws.calls();
+    const convexCalls = convex.calls();
+    // No secret, and not a setting either, on any command line.
+    const everyValue = [...secrets, LIVE_SETTINGS.operatorEmail, LIVE_SETTINGS.emailFrom, LIVE_SETTINGS.convexSiteUrl];
+    for (const { argv } of [...awsCalls, ...convexCalls]) {
+      for (const value of everyValue) expect(argv.join(" ")).not.toContain(value);
+    }
+    // Every value reached AWS in a file that is gone now.
+    for (const call of awsCalls.filter(({ argv }) => argv[1] === "put-parameter")) {
+      expect(Object.keys(call.files)).toHaveLength(1);
+      for (const file of Object.keys(call.files)) expect(existsSync(file)).toBe(false);
+    }
+    expect(leftoverSecretFolders()).toEqual(before);
+    // Convex: the production deployment, the value on stdin, the same two values as in Parameter Store.
+    expect(convexCalls.map(({ argv }) => argv)).toEqual([
+      ["env", "set", "--prod", "N8N_TO_LENDLOOP_SECRET"],
+      ["env", "set", "--prod", "LENDLOOP_TO_N8N_SECRET"],
+    ]);
+    expect(convexCalls[0].stdin).toBe(stored[at("N8N_TO_LENDLOOP_SECRET")].value);
+    expect(convexCalls[1].stdin).toBe(stored[at("LENDLOOP_TO_N8N_SECRET")].value);
+    // What it said.
+    const said = lines.join("\n");
+    for (const value of everyValue) expect(said).not.toContain(value);
+    expect(said).not.toMatch(/[0-9a-f]{32}/);
+    for (const name of LIVE_ALL) expect(said).toContain(name);
+  });
+
+  test("a second run changes nothing: every parameter stays as it was, nothing is put and Convex is not called", () => {
+    seedAll();
+    const first = aws.store();
+
+    expect(() => liveSecretsCommand(flagList(), deps([]))).toThrow(/already/);
+
+    expect(aws.store()).toEqual(first);
+    expect(aws.calls().filter(({ argv }) => argv[1] === "put-parameter")).toEqual([]);
+    expect(convex.calls()).toEqual([]);
+  });
+
+  test("--rotate-signing: new values for the two signing secrets only, here and on Convex, none on a command line", () => {
+    seedAll();
+    const first = aws.store();
+    const lines = [];
+
+    liveSecretsCommand(["--profile", "test-profile", "--region", "us-east-1", "--rotate-signing"], deps(lines));
+
+    const second = aws.store();
+    for (const name of LIVE_ALL.filter((one) => !SIGNING_NAMES.includes(one))) {
+      expect(second[at(name)]).toEqual(first[at(name)]);
+    }
+    for (const name of SIGNING_NAMES) {
+      expect(second[at(name)].value).not.toBe(first[at(name)].value);
+      expect(second[at(name)].value).toMatch(/^[0-9a-f]{64}$/);
+    }
+    const sets = convex.calls();
+    expect(sets.map(({ argv }) => argv)).toEqual([
+      ["env", "set", "--prod", "N8N_TO_LENDLOOP_SECRET"],
+      ["env", "set", "--prod", "LENDLOOP_TO_N8N_SECRET"],
+    ]);
+    expect(sets[0].stdin).toBe(second[at("N8N_TO_LENDLOOP_SECRET")].value);
+    expect(sets[1].stdin).toBe(second[at("LENDLOOP_TO_N8N_SECRET")].value);
+    for (const { argv } of [...aws.calls(), ...convex.calls()]) {
+      for (const name of SIGNING_NAMES) expect(argv.join(" ")).not.toContain(second[at(name)].value);
+    }
+    expect(lines.join("\n")).not.toContain(second[at("N8N_TO_LENDLOOP_SECRET")].value);
+    // Only the two signing parameters were written: nothing else was put.
+    expect(aws.calls().filter(({ argv }) => argv[1] === "put-parameter")).toHaveLength(2);
+  });
+
+  test("when the Convex command line fails, the message shows what it said with the secret hidden", () => {
+    seedAll();
+    const failing = fakeConvexRecorder(dir, { failOn: "N8N_TO_LENDLOOP_SECRET" });
+    let error;
+    try {
+      liveSecretsCommand(["--profile", "test-profile", "--region", "us-east-1", "--rotate-signing"], deps([], { convexCli: failing.cli }));
+    } catch (caught) {
+      error = caught;
+    }
+
+    const secret = aws.store()[at("N8N_TO_LENDLOOP_SECRET")].value;
+    expect(secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(error.message).toContain("rejected ***");
+    expect(error.message).not.toContain(secret);
+    expect(error.message).toMatch(/Parameter Store is written/i);
+    expect(error.message).toMatch(/--rotate-signing again/);
+  });
+
+  test("when AWS fails on a put, the message holds no value, the file is gone, and Convex is never called", () => {
+    process.env.FAKE_AWS_FAIL = "put";
+    const before = leftoverSecretFolders();
+    let error;
+    try {
+      liveSecretsCommand(flagList(), deps([]));
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error.message).toMatch(/AccessDenied/);
+    expect(error.message).not.toMatch(/[0-9a-f]{32}/);
+    expect(convex.calls()).toEqual([]);
+    expect(leftoverSecretFolders()).toEqual(before);
+  });
+
+  test("when AWS fails on the first question, nothing is written and nothing is read as empty", () => {
+    process.env.FAKE_AWS_FAIL = "1";
+    expect(() => liveSecretsCommand(flagList(), deps([]))).toThrow(/AccessDenied/);
+    expect(convex.calls()).toEqual([]);
+  });
+});
+
+describe("the live-secrets command", () => {
+  const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
+
+  test("is in the usage text", () => {
+    expect(run().stderr).toMatch(/live-secrets/);
+  });
+
+  test("with no flags, names the first one missing and runs nothing", () => {
+    const result = run("live-secrets");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/missing --profile/);
+    expect(result.stdout).toBe("");
+  });
+
+  test("with a bad setting, names the flag, never the value, and runs nothing", () => {
+    const bad = "secret-looking-value-not-an-address";
+    const result = run("live-secrets", ...flagList(withValue("--operator-email", bad)));
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("--operator-email");
+    expect(result.stderr).not.toContain(bad);
+    expect(result.stdout).toBe("");
+  });
+
+  test("an unknown flag", () => {
+    const result = run("live-secrets", ...flagList(), "--yes");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/unknown option --yes/);
   });
 });

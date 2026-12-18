@@ -4,11 +4,16 @@
 //   node scripts/automation.mjs n8n [--credentials-only]   put the credentials and the workflows into n8n
 //   node scripts/automation.mjs convex [--inbound-only]    set the environment variables on Convex
 //   node scripts/automation.mjs rotate                     new signing secrets: the n8n credentials, then convex
+//   node scripts/automation.mjs live-secrets --profile <p> --region <r> --operator-email <a>
+//        --email-from <s> --convex-site-url <u> [--rotate-signing]
+//                                                           the secrets of the n8n host on AWS: made up here
+//                                                           and written to Parameter Store and Convex
 //
 // Every command prints the names of what it set and never a value. The secrets live in n8n/.env,
 // which git ignores. They go to n8n as encrypted credentials and to Convex as environment
 // variables, and nowhere else: not on a command line (they travel on stdin or in a file that is
 // deleted straight after) and not in any message, including an error. Standard library only.
+// `live-secrets` does the same for the n8n host on AWS: nothing it makes up or is given is printed.
 
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -439,10 +444,11 @@ export function rotationSteps({ makeCompose, makeSetter, log = console.log }) {
 // Runs a program with an argument list and no shell, so nothing in an argument can be taken for
 // something else. Output is held and thrown away on success. On failure the error carries what the
 // program said on stderr (or on stdout when stderr is empty), with every secret replaced by ***.
-export function runProgram(command, args, { cwd, input, secrets = [] } = {}) {
+export function runProgram(command, args, { cwd, input, secrets = [], env } = {}) {
   const result = spawnSync(command, args, {
     cwd,
     input,
+    env,
     encoding: "utf8",
     shell: false,
     windowsHide: true,
@@ -467,13 +473,318 @@ const dockerCompose = (secrets) => (args, { input } = {}) =>
 
 // Sets one variable on the Convex deployment. The value goes in on stdin, which `convex env set`
 // reads when it is not given one, so it is never on a command line where another program on this
-// PC could read it.
+// PC could read it. With `prod: true` it is the production deployment of the project.
 export const convexVariableSetter =
-  (secrets, cli = CONVEX_CLI) =>
+  (secrets, cli = CONVEX_CLI, { prod = false } = {}) =>
   (name, value) => {
     if (!existsSync(cli)) throw new Error("the convex package is not installed: run npm install");
-    runProgram(process.execPath, [cli, "env", "set", name], { cwd: REPO_ROOT, input: value, secrets });
+    const args = [cli, "env", "set", ...(prod ? ["--prod"] : []), name];
+    runProgram(process.execPath, args, { cwd: REPO_ROOT, input: value, secrets });
   };
+
+// ---- live-secrets: the secrets of the n8n host --------------------------------------------------
+
+// Where the n8n host reads its settings from (its role may read this path and no more). The trailing slash
+// matters: GetParametersByPath is checked against the path as it is written.
+export const LIVE_PARAMETER_PATH = "/lendloop/n8n/";
+// The three plain settings are the three placeholders of the workflows. The five secrets are the ones
+// `init` makes up. The Resend key is not here: it is pasted into n8n's editor and this script never has it.
+const LIVE_SETTING_NAMES = WORKFLOW_TOKENS;
+const LIVE_SIGNING_ORDER = [TO_LENDLOOP_SECRET, TO_N8N_SECRET]; // Convex accepts n8n's calls before it sends its own
+
+// Files that hold a secret for as short a time as it takes to hand it to a program. They sit in a folder of
+// their own in the system's temp folder (private to the user: mode 600 in a 700 folder, and a user's own
+// temp folder on Windows), and are removed in a finally. A program that ends while one exists, by
+// process.exit or by an interrupt that ends in process.exit, removes it in the exit handler.
+const secretFolders = new Set();
+let secretExitHook = false;
+function removeSecretFolders() {
+  for (const folder of secretFolders) {
+    try {
+      rmSync(folder, { recursive: true, force: true });
+    } catch {
+      // Nothing more can be done as the program ends.
+    }
+  }
+  secretFolders.clear();
+}
+
+// Calls `work` with the path of a file that holds `value` (no line end added), and removes the file after.
+export function withSecretFile(value, work) {
+  if (!secretExitHook) {
+    secretExitHook = true;
+    process.on("exit", removeSecretFolders);
+  }
+  const folder = mkdtempSync(path.join(tmpdir(), "lendloop-ssm-"));
+  secretFolders.add(folder);
+  try {
+    const file = path.join(folder, "value");
+    writeFileSync(file, value, { flag: "wx", mode: 0o600 });
+    return work(file);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+    secretFolders.delete(folder);
+  }
+}
+
+// Parameter Store through the AWS command line. A value goes to it as `--value file://<path>`, with the
+// value in a file that is gone when the call is over, so it is on no command line; the names and the
+// settings of the call are, and none of those is a secret. `secrets` is a list that errors are cleaned of: it
+// may grow after this is made.
+export function awsParameterStore({ profile, region, command = "aws", commandArgs = [], secrets = [] }) {
+  const run = (args, hide = []) =>
+    runProgram(command, [...commandArgs, ...args, "--profile", profile, "--region", region], {
+      secrets: [...secrets, ...hide],
+      env: { ...process.env, AWS_PAGER: "" },
+    });
+  return {
+    // The names, never the values, of the parameters whose name begins with `prefix`.
+    listNames(prefix) {
+      const answer = run([
+        "ssm",
+        "describe-parameters",
+        "--parameter-filters",
+        `Key=Name,Option=BeginsWith,Values=${prefix}`,
+        "--query",
+        "Parameters[].Name",
+        "--output",
+        "json",
+      ]);
+      let names;
+      try {
+        names = JSON.parse(answer);
+      } catch {
+        names = null;
+      }
+      if (!Array.isArray(names) || !names.every((name) => typeof name === "string")) {
+        throw new Error("AWS did not answer with a list of parameter names");
+      }
+      return names;
+    },
+    // Creates a parameter, or replaces one when `overwrite` is true. A new one is tagged Project=lendloop (AWS
+    // refuses tags on a replacement).
+    put({ name, value, type, overwrite }) {
+      const mode = overwrite ? ["--overwrite"] : ["--no-overwrite", "--tags", "Key=Project,Value=lendloop"];
+      withSecretFile(value, (file) => {
+        run(["ssm", "put-parameter", "--name", name, "--type", type, "--value", `file://${file}`, ...mode], [value]);
+      });
+    },
+  };
+}
+
+const LIVE_FLAGS = {
+  "--profile": "profile",
+  "--region": "region",
+  "--operator-email": "operatorEmail",
+  "--email-from": "emailFrom",
+  "--convex-site-url": "convexSiteUrl",
+};
+// What a setting may not hold: a quote or a backslash (they end or bend the strings it is written into), or anything
+// but printable ASCII (the AWS command line reads a file in the encoding of the machine, and a value of plain
+// ASCII reads the same in all of them).
+const UNSAFE_CHARACTER = /[^\x20-\x7e]|["'\\]/;
+
+// What each flag takes. A problem names the flag and never what was given.
+const LIVE_RULES = {
+  "--profile": [(value) => /^[A-Za-z0-9_.@:+=,-]{1,128}$/.test(value), "must be the name of an AWS profile"],
+  "--region": [(value) => /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/.test(value), "must be an AWS region such as us-east-1"],
+  "--operator-email": [
+    (value) => !UNSAFE_CHARACTER.test(value) && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(value),
+    "must be one email address, with no quote, backslash, space or control character",
+  ],
+  "--email-from": [
+    (value) =>
+      value.length <= 200 &&
+      !UNSAFE_CHARACTER.test(value) &&
+      /^(?:[^<>]*<[^<>\s@]+@[^<>\s@]+>|[^<>\s@]+@[^<>\s@]+)$/.test(value),
+    'must be an address or "Name <address>", with no quote, backslash or control character',
+  ],
+};
+
+// The address of the Convex site as the workflows need it: https, a host and nothing else. Trailing slashes are
+// taken off. Returns null for anything else.
+function convexSiteAddress(value) {
+  try {
+    const url = new URL(value.replace(/\/+$/, ""));
+    const plain = url.protocol === "https:" && url.hostname.includes(".") && url.username === "" && url.password === "";
+    return plain && url.search === "" && url.hash === "" && url.pathname === "/" && !UNSAFE_CHARACTER.test(value)
+      ? `https://${url.host}`
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+// The flags of `live-secrets`, checked. With --rotate-signing only the profile and the region are needed,
+// and the settings are refused: that mode touches the two signing secrets and nothing else.
+export function parseLiveSecretsArgs(args) {
+  const given = new Map();
+  let rotateSigning = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--rotate-signing") {
+      rotateSigning = true;
+      continue;
+    }
+    if (!arg.startsWith("--")) throw new Error("unexpected argument: a value must follow its flag");
+    const equals = arg.indexOf("=");
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+    if (!Object.hasOwn(LIVE_FLAGS, flag)) throw new Error(`unknown option ${flag}`);
+    let value = equals === -1 ? undefined : arg.slice(equals + 1);
+    if (value === undefined) {
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("--")) throw new Error(`${flag} needs a value`);
+      value = next;
+      i += 1;
+    }
+    if (given.has(flag)) throw new Error(`${flag} was given twice`);
+    given.set(flag, value);
+  }
+
+  const settingFlags = ["--operator-email", "--email-from", "--convex-site-url"];
+  if (rotateSigning) {
+    for (const flag of settingFlags) {
+      if (given.has(flag)) throw new Error(`--rotate-signing changes only the two signing secrets: leave out ${flag}`);
+    }
+  }
+  const needed = rotateSigning ? ["--profile", "--region"] : Object.keys(LIVE_FLAGS);
+  for (const flag of needed) if (!given.has(flag)) throw new Error(`missing ${flag}`);
+
+  const settings = { rotateSigning };
+  for (const [flag, key] of Object.entries(LIVE_FLAGS)) {
+    const value = given.get(flag);
+    if (value === undefined) {
+      settings[key] = undefined;
+    } else if (flag === "--convex-site-url") {
+      settings[key] = convexSiteAddress(value);
+      if (settings[key] === null) throw new Error(`${flag} must be an https address with no path, such as https://<name>.convex.site`);
+    } else {
+      if (!LIVE_RULES[flag][0](value)) throw new Error(`${flag} ${LIVE_RULES[flag][1]}`);
+      settings[key] = value;
+    }
+  }
+  return settings;
+}
+
+// What `live-secrets` does. `ssm` and `setConvexVariable` are the two places the values go to (see
+// awsParameterStore and convexVariableSetter), `generate` makes a secret, and `hidden` is the list that the
+// command lines' errors are cleaned of: each secret is added to it as it is made.
+//
+// A first run makes the five secrets and writes them, and the three settings, to Parameter Store. It
+// refuses to touch anything when any of the eight is already there: the n8n encryption key must survive,
+// and a value that is replaced cannot be put back. Then the two signing secrets go to the Convex
+// production deployment, the same two values. With rotateSigning the two signing secrets are made again
+// and replaced in both places, and nothing else changes.
+export function runLiveSecrets({
+  settings,
+  rotateSigning = false,
+  ssm,
+  setConvexVariable,
+  generate = newSecret,
+  log = console.log,
+  hidden = [],
+}) {
+  const at = (name) => `${LIVE_PARAMETER_PATH}${name}`;
+  const wanted = [...SECRET_KEYS, ...LIVE_SETTING_NAMES];
+  const existing = new Set(ssm.listNames(LIVE_PARAMETER_PATH));
+  const present = wanted.filter((name) => existing.has(at(name)));
+  const deleteHint = `aws ssm delete-parameter --name ${LIVE_PARAMETER_PATH}<NAME>`;
+
+  let written; // [name, value, type][]
+  if (rotateSigning) {
+    const missing = wanted.filter((name) => !present.includes(name));
+    if (missing.length > 0) {
+      throw new Error(
+        `cannot rotate: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not in Parameter Store. Nothing was written. ` +
+          "Run without --rotate-signing first.",
+      );
+    }
+    written = LIVE_SIGNING_ORDER.map((name) => [name, generate(), "SecureString"]);
+  } else {
+    if (present.length > 0) {
+      throw new Error(
+        `already set in Parameter Store: ${present.join(", ")}. Nothing was written and nothing was replaced (the n8n encryption key must survive). ` +
+          "To replace only the two signing secrets, run with --rotate-signing. " +
+          `If an earlier run stopped half way, delete the parameters it made (${deleteHint}) and run again.`,
+      );
+    }
+    const plain = { LENDLOOP_API_URL: settings.convexSiteUrl, EMAIL_FROM: settings.emailFrom, OPERATOR_EMAIL: settings.operatorEmail };
+    written = [
+      ...SECRET_KEYS.map((name) => [name, generate(), "SecureString"]),
+      ...LIVE_SETTING_NAMES.map((name) => [name, plain[name], "String"]),
+    ];
+  }
+  hidden.push(...written.filter(([, , type]) => type === "SecureString").map(([, value]) => value));
+  const values = Object.fromEntries(written.map(([name, value]) => [name, value]));
+
+  const done = [];
+  for (const [name, value, type] of written) {
+    try {
+      ssm.put({ name: at(name), value, type, overwrite: rotateSigning });
+    } catch (error) {
+      throw new Error(
+        `${error.message}\nStopped at ${name}. ` +
+          (rotateSigning
+            ? `Replaced before it: ${done.join(", ") || "none"}. Run --rotate-signing again. Nothing was sent to Convex.`
+            : `Parameter Store holds ${done.join(", ") || "none of them"} (delete them with ${deleteHint} before running again). Nothing was sent to Convex.`),
+      );
+    }
+    done.push(name);
+    log(`${rotateSigning ? "Replaced" : "Created"} ${type} ${at(name)}`);
+  }
+
+  // The same two values go to Convex: the secret n8n signs with first, so that Convex accepts n8n's calls
+  // before it sends any of its own.
+  for (const name of LIVE_SIGNING_ORDER) {
+    try {
+      setConvexVariable(name, values[name]);
+    } catch (error) {
+      throw new Error(
+        `${error.message}\nParameter Store is written, but Convex is not (it stopped at ${name}). ` +
+          (rotateSigning
+            ? "Run --rotate-signing again to write the signing secrets to both."
+            : "Run it again with --rotate-signing: that writes new signing secrets to both."),
+      );
+    }
+    log(`Set ${name} on the Convex production deployment`);
+  }
+  if (rotateSigning) {
+    log("n8n still holds the old signing secrets: put the new ones into it (in Session Manager on the instance: sudo bash /opt/lendloop/provision.sh).");
+    log("Until then n8n and Convex refuse each other's calls, and Convex tries again.");
+  } else {
+    log("The Resend key is not handled here: paste it into the Resend API credential in the n8n editor.");
+  }
+}
+
+// `live-secrets` as the command line runs it. `makeSsm` and `makeConvexSetter` make the two places the
+// values go to, and are given the list that errors are cleaned of; tests hand in stand-ins.
+export function liveSecretsCommand(
+  args,
+  {
+    makeSsm = ({ profile, region }, hidden) => awsParameterStore({ profile, region, secrets: hidden }),
+    makeConvexSetter = (hidden) => convexVariableSetter(hidden, CONVEX_CLI, { prod: true }),
+    generate = newSecret,
+    log = console.log,
+  } = {},
+) {
+  let settings;
+  try {
+    settings = parseLiveSecretsArgs(args);
+  } catch (error) {
+    error.message += "\n(run `node scripts/automation.mjs` with no command to see the options)";
+    throw error;
+  }
+  const hidden = [];
+  runLiveSecrets({
+    settings,
+    rotateSigning: settings.rotateSigning,
+    ssm: makeSsm(settings, hidden),
+    setConvexVariable: makeConvexSetter(hidden),
+    generate,
+    log,
+    hidden,
+  });
+}
 
 function readEnvText() {
   if (!existsSync(ENV_PATH)) throw new Error("n8n/.env does not exist: run `node scripts/automation.mjs init` first");
@@ -492,6 +803,11 @@ const USAGE = `Usage: node scripts/automation.mjs <command>
   n8n [--credentials-only]     put the credentials, and the workflows, into the running n8n
   convex [--inbound-only]      set the environment variables on the Convex deployment
   rotate                       new signing secrets: the n8n credentials, then convex
+  live-secrets --profile <p> --region <r> --operator-email <a> --email-from <s> --convex-site-url <u>
+               [--rotate-signing]
+                               make up the secrets of the n8n host on AWS and write them to Parameter
+                               Store and the Convex production deployment; prints only names.
+                               --rotate-signing replaces the two signing secrets and nothing else
 `;
 
 // What `init` says to do next, once the file is made, in the order that works. n8n has to be up before
@@ -550,6 +866,15 @@ const COMMANDS = {
       );
     },
   },
+  // Takes flags with values, which it reads itself.
+  "live-secrets": {
+    own: true,
+    run(args) {
+      // An interrupt ends the program through process.exit, which removes the file a secret may be in.
+      for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(130));
+      liveSecretsCommand(args);
+    },
+  },
 };
 
 export function main(argv) {
@@ -563,7 +888,7 @@ export function main(argv) {
     console.error(`unknown command "${name}"\n\n${USAGE}`);
     return 1;
   }
-  const unknown = flags.filter((flag) => !command.flags.includes(flag));
+  const unknown = command.own ? [] : flags.filter((flag) => !command.flags.includes(flag));
   if (unknown.length > 0) {
     console.error(`unknown option ${unknown.join(" ")} for ${name}\n\n${USAGE}`);
     return 1;

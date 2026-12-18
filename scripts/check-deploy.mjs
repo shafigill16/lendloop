@@ -1,0 +1,421 @@
+// Checks the three files that make up the n8n host: deploy/docker-compose.yml, deploy/Caddyfile and
+// deploy/provision.sh. The host is public, holds the secrets of the whole app, and is replaced (not
+// patched) whenever a file in the bundle changes, so a slip here is found by this check and not by
+// the deploy. One line to a problem.
+//
+//   node scripts/check-deploy.mjs [folder]      (the folder is deploy by default)
+//
+// It never prints what it found, only where: a problem names the service and the setting, never a
+// value, so a secret that slipped into a file does not get into the log of the check.
+
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { isEntryPoint } from "./automation.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_FOLDER = path.join(REPO_ROOT, "deploy");
+const DEFAULT_REFERENCE = path.join(REPO_ROOT, "n8n", "docker-compose.yml");
+
+// EC2 allows 16 KB of user data, and the stack puts provision.sh into it after about 2.5 KB of its own
+// lines (the bundle's address, the attachment of the data volume). Well under the rest, so that the
+// stack can grow a little without a surprise at deploy time.
+export const MAX_PROVISION_BYTES = 10 * 1024;
+
+// Where everything that must outlive the instance lives: the separate data volume.
+const DATA_ROOT = "/var/lib/lendloop";
+// The shortest time a container is given to stop. An instance replacement terminates the old instance, and
+// Docker stops its containers on the way out: Postgres and n8n need time to shut down cleanly.
+const MIN_STOP_SECONDS = 60;
+const STOP_NEEDS_TIME = ["postgres", "n8nio/n8n"];
+// The images whose tag is the one that n8n/docker-compose.yml (the setup on this PC) runs.
+const SAME_TAG_AS_LOCAL = ["n8nio/n8n", "n8nio/runners", "postgres"];
+// Only Caddy publishes ports, and only these two.
+const CADDY_PORTS = ["80:80", "443:443"];
+// What the compose file must not name: these reach n8n as credentials and as text in the imported workflows,
+// never as the environment of a container.
+const NOT_FOR_CONTAINERS = ["LENDLOOP_TO_N8N_SECRET", "N8N_TO_LENDLOOP_SECRET", "OPERATOR_EMAIL", "EMAIL_FROM"];
+const HOSTNAME = "n8n.shafigill.com";
+
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+// ---- reading the compose file -----------------------------------------------------------------
+
+const unquote = (value) => value.trim().replace(/^(["'])(.*)\1$/, "$2");
+
+// The text without comments or carriage returns. A comment starts at a # that follows a space or begins the line.
+const withoutComments = (text) => text.replace(/\r/g, "").replace(/(^|\s)#.*$/gm, "");
+
+const indentOf = (line) => line.length - line.trimStart().length;
+
+// The services of a compose file: { top, services }, where `top` holds its top-level keys and each service
+// its name and the lines of its body (indented more than the name). Only the plain block style this
+// repo's compose files are written in is read.
+function parseCompose(text) {
+  const top = new Set();
+  const services = new Map();
+  let inServices = false;
+  let current = null;
+  for (const line of withoutComments(text).split("\n")) {
+    if (line.trim() === "") continue;
+    const indent = indentOf(line);
+    if (indent === 0) {
+      const key = line.match(/^([A-Za-z0-9_.-]+):/)?.[1];
+      if (key) top.add(key);
+      inServices = key === "services";
+      current = null;
+    } else if (inServices && indent === 2) {
+      const name = line.trim().match(/^([A-Za-z0-9_.-]+):$/)?.[1];
+      current = name ? { name, lines: [] } : null;
+      if (current) services.set(name, current);
+    } else if (inServices && current) {
+      current.lines.push(line);
+    }
+  }
+  return { top, services };
+}
+
+// The value of a setting written on one line at the first level of a service: `restart: unless-stopped`.
+function scalarOf(service, key) {
+  for (const line of service.lines) {
+    const match = line.match(new RegExp(`^ {4}${key}:\\s*(.*)$`));
+    if (match && indentOf(line) === 4) return unquote(match[1]);
+  }
+  return undefined;
+}
+
+// The lines under a setting at the first level of a service (`ports:`, `logging:` ...).
+function blockOf(service, key) {
+  const start = service.lines.findIndex((line) => indentOf(line) === 4 && new RegExp(`^ {4}${key}:\\s*$`).test(line));
+  if (start === -1) return undefined;
+  const block = [];
+  for (const line of service.lines.slice(start + 1)) {
+    if (indentOf(line) <= 4) break;
+    block.push(line);
+  }
+  return block;
+}
+
+const hasKey = (service, key) => service.lines.some((line) => indentOf(line) === 4 && new RegExp(`^ {4}${key}:`).test(line));
+
+function parseImage(image) {
+  const slash = image.lastIndexOf("/");
+  const colon = image.lastIndexOf(":");
+  return colon > slash ? { repo: image.slice(0, colon), tag: image.slice(colon + 1) } : { repo: image, tag: "" };
+}
+
+// The ports a service publishes, as written ("80:80"), or null when they are written in a form not read here.
+function portsOf(service) {
+  const inline = scalarOf(service, "ports");
+  if (inline?.startsWith("[")) return inline.slice(1, -1).split(",").map(unquote).filter(Boolean);
+  const block = blockOf(service, "ports");
+  if (!block) return [];
+  const ports = [];
+  for (const line of block) {
+    const item = line.trim().match(/^-\s*(.+)$/);
+    if (!item || /:\s/.test(item[1]) || item[1].endsWith(":")) return null;
+    ports.push(unquote(item[1]));
+  }
+  return ports;
+}
+
+// What the volumes of a service mount: { source, form }, in either the long or the short form.
+function volumesOf(service) {
+  const block = blockOf(service, "volumes") ?? [];
+  const mounts = [];
+  let long = null;
+  for (const line of block) {
+    const typed = line.match(/^\s*-\s*type:\s*(\S+)/);
+    const item = line.match(/^\s*-\s*(\S.*)$/);
+    if (typed) {
+      long = { form: "long", type: unquote(typed[1]), source: "" };
+      mounts.push(long);
+    } else if (item) {
+      long = null;
+      const text = unquote(item[1]);
+      mounts.push({ form: "short", type: "", source: text.split(":")[0], text });
+    } else if (long) {
+      const source = line.match(/^\s*source:\s*(\S+)/);
+      if (source) long.source = unquote(source[1]);
+    }
+  }
+  return mounts;
+}
+
+// An environment setting of a service, in the map form (NAME: value) or the list form (- NAME=value).
+function envOf(service, name) {
+  for (const line of blockOf(service, "environment") ?? []) {
+    const map = line.match(new RegExp(`^\\s+${name}:\\s*(.*)$`));
+    if (map) return unquote(map[1]);
+    const list = line.match(new RegExp(`^\\s+-\\s*${name}=(.*)$`));
+    if (list) return unquote(list[1]);
+  }
+  return undefined;
+}
+
+// A duration written as Compose reads it (60s, 1m30s, 1.5m, 2h, 500ms) in seconds, or NaN.
+function seconds(duration) {
+  const text = duration.trim();
+  if (text === "") return Number.NaN;
+  const units = { ns: 1e-9, us: 1e-6, µs: 1e-6, ms: 1e-3, s: 1, m: 60, h: 3600 };
+  const parts = [...text.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/g)];
+  if (parts.map((part) => part[0]).join("") !== text) return Number.NaN;
+  return parts.reduce((sum, [, amount, unit]) => sum + Number(amount) * units[unit], 0);
+}
+
+// ---- the rules --------------------------------------------------------------------------------
+
+function checkCompose(text, referenceText, problems) {
+  const file = "docker-compose.yml";
+  const add = (message) => problems.push(`${file}: ${message}`);
+  const { top, services } = parseCompose(text);
+
+  if (top.has("volumes")) {
+    add(`top-level volumes: named volumes live on the root volume, which is thrown away with the instance; use bind mounts under ${DATA_ROOT}/`);
+  }
+
+  for (const name of NOT_FOR_CONTAINERS) {
+    if (withoutComments(text).includes(name)) add(`${name} must not reach a container (provision.sh reads it; the containers do not)`);
+  }
+
+  // The image tags: pinned, and the ones that run on this PC.
+  const local = referenceText === null ? null : parseCompose(referenceText);
+  const localTags = new Map();
+  for (const service of local?.services.values() ?? []) {
+    const image = scalarOf(service, "image");
+    if (image) localTags.set(parseImage(image).repo, parseImage(image).tag);
+  }
+  const seen = new Set();
+  for (const service of services.values()) {
+    const image = scalarOf(service, "image") ?? "";
+    const { repo, tag } = parseImage(image);
+    seen.add(repo);
+    if (!/^\d+\.\d+/.test(tag)) {
+      add(`${service.name}: image ${image || "(none)"} is not pinned to a version`);
+    } else if (SAME_TAG_AS_LOCAL.includes(repo) && localTags.has(repo) && localTags.get(repo) !== tag) {
+      add(`${service.name}: image ${image} must have the tag ${localTags.get(repo)} that n8n/docker-compose.yml runs`);
+    }
+  }
+  for (const repo of SAME_TAG_AS_LOCAL) {
+    if (local && !localTags.has(repo)) add(`n8n/docker-compose.yml has no ${repo} image to compare with`);
+    if (!seen.has(repo)) add(`no service runs ${repo}`);
+  }
+
+  let caddy = null;
+  for (const service of services.values()) {
+    const { repo } = parseImage(scalarOf(service, "image") ?? "");
+    const isCaddy = repo === "caddy";
+    if (isCaddy) caddy = service;
+
+    if (hasKey(service, "env_file")) add(`${service.name}: env_file is not allowed: values reach containers by \${VAR} substitution only`);
+
+    // The ports. Only Caddy publishes any, and only its two.
+    const ports = portsOf(service);
+    if (ports === null) {
+      add(`${service.name}: ports are written in a form this check does not read: use "80:80"`);
+    } else if (!isCaddy && ports.length > 0) {
+      add(`${service.name}: publishes ${ports.join(", ")}; only caddy publishes ports`);
+    } else if (isCaddy) {
+      const extra = ports.filter((port) => !CADDY_PORTS.includes(port));
+      if (extra.length > 0) add(`${service.name}: publishes ${extra.join(", ")}; only ${CADDY_PORTS.join(" and ")} are allowed`);
+      for (const port of CADDY_PORTS) if (!ports.includes(port)) add(`${service.name}: does not publish ${port}`);
+    }
+    if (scalarOf(service, "network_mode") === "host") add(`${service.name}: network_mode: host goes round the port rule`);
+    if (scalarOf(service, "privileged")?.toLowerCase() === "true") add(`${service.name}: privileged: true is not allowed`);
+    if (scalarOf(service, "pid") === "host") add(`${service.name}: pid: host is not allowed`);
+
+    // Volumes: everything that must outlive the instance is a bind mount on the data volume.
+    for (const mount of volumesOf(service)) {
+      const source = mount.source;
+      const text = mount.text ?? source;
+      if (text.includes("docker.sock")) {
+        add(`${service.name}: mounts the Docker socket (docker.sock), which is root on the host`);
+      } else if (mount.form === "long" && mount.type !== "bind") {
+        add(`${service.name}: a ${mount.type || "typeless"} volume ${source}: only bind mounts under ${DATA_ROOT}/ may hold data`);
+      } else if (source === "./Caddyfile") {
+        // The one file that comes from the bundle folder and not from the data volume.
+      } else if (!source.startsWith("/") && !source.startsWith(".")) {
+        add(`${service.name}: volume ${source} is a named volume, which lives on the root volume; use a bind mount under ${DATA_ROOT}/`);
+      } else if (!source.startsWith(`${DATA_ROOT}/`) || source.split("/").includes("..")) {
+        add(`${service.name}: bind mount ${source} is not under ${DATA_ROOT}/, so it is lost when the instance is replaced`);
+      }
+    }
+
+    // A restart policy, log rotation and a memory limit on every service.
+    const restart = scalarOf(service, "restart");
+    if (restart === undefined || ["no", "none", "false"].includes(restart.toLowerCase())) {
+      add(`${service.name}: no restart policy (restart: unless-stopped)`);
+    }
+    const logging = (blockOf(service, "logging") ?? []).join("\n");
+    if (logging === "") {
+      add(`${service.name}: no logging block: log rotation needs max-size and max-file`);
+    } else {
+      for (const key of ["max-size", "max-file"]) {
+        if (!new RegExp(`^\\s+${key}:\\s*\\S`, "m").test(logging)) add(`${service.name}: logging has no ${key}`);
+      }
+    }
+    if (scalarOf(service, "mem_limit") === undefined) add(`${service.name}: no mem_limit: one service can use up the 2 GB of the host`);
+
+    if (STOP_NEEDS_TIME.includes(repo)) {
+      const grace = scalarOf(service, "stop_grace_period");
+      if (grace === undefined || !(seconds(grace) >= MIN_STOP_SECONDS)) {
+        add(`${service.name}: stop_grace_period must be at least ${MIN_STOP_SECONDS}s so that a replaced instance stops it cleanly`);
+      }
+    }
+
+    if (repo === "n8nio/n8n") {
+      const secure = envOf(service, "N8N_SECURE_COOKIE");
+      if (secure === undefined || secure.toLowerCase() !== "true") {
+        add(`${service.name}: N8N_SECURE_COOKIE must be set to "true": the editor is on https`);
+      }
+    }
+  }
+  if (caddy === null) add("no service runs caddy");
+}
+
+// The named matchers of a Caddyfile: { name, paths, methods, notMethods }, from the one-line form
+// (`@name path /a /b`) and the block form (`@name { path /a ... not method POST }`).
+function matchersOf(code) {
+  const matchers = [];
+  const lines = code.split("\n").map((line) => line.trim());
+  for (let i = 0; i < lines.length; i += 1) {
+    const one = lines[i].match(/^@(\S+)\s+path\s+(.+)$/);
+    const block = lines[i].match(/^@(\S+)\s*\{$/);
+    if (one) {
+      matchers.push({ name: one[1], paths: one[2].split(/\s+/), methods: [], notMethods: [] });
+    } else if (block) {
+      const matcher = { name: block[1], paths: [], methods: [], notMethods: [] };
+      for (i += 1; i < lines.length && lines[i] !== "}"; i += 1) {
+        const path = lines[i].match(/^path\s+(.+)$/);
+        const method = lines[i].match(/^method\s+(.+)$/);
+        const notMethod = lines[i].match(/^not\s+method\s+(.+)$/);
+        if (path) matcher.paths.push(...path[1].split(/\s+/));
+        if (method) matcher.methods.push(...method[1].split(/\s+/));
+        if (notMethod) matcher.notMethods.push(...notMethod[1].split(/\s+/));
+      }
+      matchers.push(matcher);
+    }
+  }
+  return matchers;
+}
+
+function checkCaddyfile(text, problems) {
+  const add = (message) => problems.push(`Caddyfile: ${message}`);
+  const code = withoutComments(text);
+  const matchers = matchersOf(code);
+  const answers = [...code.matchAll(/^\s*respond\s+@(\S+)\s+(\d{3})\b/gm)].map((match) => ({ name: match[1], status: Number(match[2]) }));
+  const answeredWith = (matcher, accept) => answers.some((answer) => answer.name === matcher.name && accept(answer.status));
+
+  if (!new RegExp(`^${HOSTNAME.replaceAll(".", "\\.")}\\b[^\\n{]*\\{`, "m").test(code)) {
+    add(`no site for ${HOSTNAME}`);
+  }
+
+  if (/^\s*http:\/\//m.test(code) || /^\s*:80\b/m.test(code) || /\bauto_https\s+(off|disable_redirects)\b/.test(code)) {
+    add("serves plain http (an http:// or :80 site, or auto_https turned off or its redirects disabled): port 80 may only answer the certificate check and redirect to https");
+  }
+
+  const refusesTest = matchers.some(
+    (matcher) =>
+      matcher.paths.some((one) => one === "/webhook-test/*" || one === "/webhook-test*") &&
+      matcher.methods.length === 0 &&
+      matcher.notMethods.length === 0 &&
+      answeredWith(matcher, (status) => status >= 400 && status < 500),
+  );
+  if (!refusesTest) {
+    add("/webhook-test/* is not refused: it needs a path matcher for /webhook-test/* and a respond with a 4xx status that uses it");
+  }
+
+  const onlyPost = matchers.some(
+    (matcher) =>
+      matcher.paths.some((one) => one === "/webhook/*" || one === "/webhook*") &&
+      matcher.methods.length === 0 &&
+      matcher.notMethods.map((method) => method.toUpperCase()).includes("POST") &&
+      answeredWith(matcher, (status) => status === 405),
+  );
+  if (!onlyPost) {
+    add("/webhook/* is not limited to POST: it needs a path matcher for /webhook/*, `not method POST`, and a respond 405 that uses it");
+  }
+}
+
+function checkProvision(text, problems) {
+  const add = (message) => {
+    if (!problems.includes(`provision.sh: ${message}`)) problems.push(`provision.sh: ${message}`);
+  };
+  const bytes = Buffer.byteLength(text.replaceAll("\r", ""));
+  if (bytes > MAX_PROVISION_BYTES) {
+    add(`${bytes} bytes is over the limit of ${MAX_PROVISION_BYTES} bytes: the script is embedded in the instance's user data, which EC2 limits to 16 KB, and the stack adds its own lines in front`);
+  }
+  const code = text
+    .replaceAll("\r", "")
+    .split("\n")
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n");
+
+  if (/(^|[\s;&|(])(?:set\s+-[A-Za-z]*x[A-Za-z]*|set\s+-o\s+xtrace|(?:ba)?sh\s+-[A-Za-z]*x)\b/m.test(code)) {
+    add("turns xtrace on (set -x or bash -x), which would print every secret it handles into the log");
+  }
+  if (!/^set -(?=[A-Za-z]*e)(?=[A-Za-z]*u)[A-Za-z]*o pipefail\s*$/m.test(code)) {
+    add("does not start strict mode (set -Eeuo pipefail)");
+  }
+
+  // A disk is formatted only when it has no filesystem (blkid -p says so) and its first megabyte is blank:
+  // a damaged filesystem has no readable signature either, and the data volume holds the database.
+  const format = code.search(/\bmkfs(\.\w+)?\b/);
+  if (format !== -1) {
+    const probe = code.search(/\bblkid\s+-p\b/);
+    const blank = code.search(/\bcmp\b[^\n]*\/dev\/zero/);
+    if (probe === -1 || probe > format || blank === -1 || blank > format) {
+      add("formats a disk without first probing it (blkid -p) and checking that its first megabyte is blank (cmp ... /dev/zero)");
+    }
+  }
+
+  // The instance role may read parameter/lendloop/n8n/* and no more. GetParametersByPath is checked against
+  // the path as it is written in the request, and /lendloop/n8n without its slash is not covered by that.
+  const slashMessage = "the parameters are read from a path with no trailing slash, which the instance role does not cover: write /lendloop/n8n/";
+  if (!/get-parameters-by-path/.test(code)) add("does not read the parameters with get-parameters-by-path");
+  if (/\/lendloop\/n8n(?!\/)/.test(code)) add(slashMessage);
+  for (const [, value] of code.matchAll(/--path\s+("[^"]*"|'[^']*'|\S+)/g)) {
+    const given = unquote(value);
+    // The variable carries the slash (its default is checked above, and the script refuses one without).
+    if (/^\$\{?PARAMETER_PATH\}?$/.test(given)) continue;
+    if (!given.endsWith("/")) add(slashMessage);
+  }
+}
+
+// The problems in a deploy folder, one line each; an empty list means it is fine. `referenceCompose` is
+// the compose file of the setup on this PC, whose image tags the deploy folder must use as well.
+export function checkDeploy(folder, { referenceCompose = DEFAULT_REFERENCE } = {}) {
+  const problems = [];
+  const read = (name) => (existsSync(path.join(folder, name)) ? readFileSync(path.join(folder, name), "utf8") : null);
+  const compose = read("docker-compose.yml");
+  const caddyfile = read("Caddyfile");
+  const provision = read("provision.sh");
+
+  if (compose === null) {
+    problems.push("docker-compose.yml: is missing");
+  } else if (!existsSync(referenceCompose)) {
+    problems.push("reference n8n/docker-compose.yml is missing, so the image tags cannot be compared");
+    checkCompose(compose, null, problems);
+  } else {
+    checkCompose(compose, readFileSync(referenceCompose, "utf8"), problems);
+  }
+  if (caddyfile === null) problems.push("Caddyfile: is missing");
+  else checkCaddyfile(caddyfile, problems);
+  if (provision === null) problems.push("provision.sh: is missing");
+  else checkProvision(provision, problems);
+  return problems;
+}
+
+function main(args) {
+  const problems = checkDeploy(args[0] ? path.resolve(args[0]) : DEFAULT_FOLDER);
+  const summary = "3 files checked";
+  if (problems.length === 0) {
+    console.log(summary);
+    return 0;
+  }
+  for (const problem of problems) console.error(problem);
+  console.error(`${summary}, ${plural(problems.length, "problem")}`);
+  return 1;
+}
+
+if (isEntryPoint(import.meta.url)) process.exitCode = main(process.argv.slice(2));

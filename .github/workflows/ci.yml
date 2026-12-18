@@ -35,6 +35,9 @@ jobs:
       - run: node scripts/check-docs.mjs
       # The committed n8n workflows hold no secret, no personal address and no pinned test data.
       - run: node scripts/check-n8n-exports.mjs
+      # The files of the n8n host (compose, Caddy, first-boot script) follow their rules: the same image tags as
+      # here, no published port but Caddy's, nothing but a redirect on port 80, a script that fits the user data.
+      - run: node scripts/check-deploy.mjs deploy
 
   infra:
     name: AWS stack tests

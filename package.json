@@ -10,7 +10,8 @@
     "check:docs": "node scripts/check-docs.mjs",
     "typecheck": "next typegen && tsc --noEmit",
     "test": "vitest run",
-    "check:n8n": "node scripts/check-n8n-exports.mjs"
+    "check:n8n": "node scripts/check-n8n-exports.mjs",
+    "check:deploy": "node scripts/check-deploy.mjs deploy"
   },
   "dependencies": {
     "@clerk/nextjs": "^7.12.4",

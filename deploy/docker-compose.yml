@@ -1,0 +1,155 @@
+# n8n for LendLoop on its one small instance: Caddy in front, n8n, its task runner and Postgres.
+# provision.sh starts it from /opt/lendloop, after it has written /opt/lendloop/.env from Parameter Store.
+#
+# Values reach the containers by ${VAR} substitution from that .env, never through env_file: the signing
+# secrets and the operator's address are only for provision.sh, and never enter a container's environment.
+#
+# Everything that must outlive the instance (the database, n8n's own folder, Caddy's certificates) is a bind
+# mount under /var/lib/lendloop, the separate data volume. A replaced instance mounts the same volume and
+# finds it all again. create_host_path: false makes Docker refuse to start a container whose folder is not
+# there (the volume did not mount) instead of quietly starting it on an empty disk. The image tags of n8n,
+# the runners and Postgres are the ones n8n/docker-compose.yml runs, and scripts/check-deploy.mjs checks that.
+name: lendloop-n8n
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    # An instance replacement terminates the old one, which stops its containers: a clean stop needs time.
+    stop_grace_period: 60s
+    mem_limit: 384m
+    # No ports: only n8n talks to the database, over the network Compose makes for this project.
+    environment:
+      POSTGRES_DB: n8n
+      POSTGRES_USER: n8n
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?provision.sh writes it from Parameter Store}"
+    volumes:
+      - type: bind
+        source: /var/lib/lendloop/postgres
+        target: /var/lib/postgresql/data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "n8n", "-d", "n8n"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  n8n:
+    image: n8nio/n8n:3.5.5
+    restart: unless-stopped
+    stop_grace_period: 60s
+    # Room for the second n8n process that every `n8n import:` and `n8n publish:` command starts in here.
+    mem_limit: 1g
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # No ports: Caddy reaches n8n over the Compose network, and nothing else does.
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: "5432"
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: n8n
+      DB_POSTGRESDB_PASSWORD: "${POSTGRES_PASSWORD:?provision.sh writes it from Parameter Store}"
+      N8N_ENCRYPTION_KEY: "${N8N_ENCRYPTION_KEY:?provision.sh writes it from Parameter Store}"
+      GENERIC_TIMEZONE: UTC
+      TZ: UTC
+      # n8n sits behind Caddy: one proxy, which sets the X-Forwarded headers.
+      N8N_HOST: n8n.shafigill.com
+      N8N_PROTOCOL: https
+      N8N_EDITOR_BASE_URL: https://n8n.shafigill.com/
+      N8N_WEBHOOK_URL: https://n8n.shafigill.com/
+      N8N_PROXY_HOPS: "1"
+      N8N_SECURE_COOKIE: "true"
+      N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS: "true"
+      # Runs that went fine are not kept. Failed ones are, for a week.
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_ERROR: all
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168"
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      # Workflows read their secrets from credentials and never from the environment.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      # Code steps run in the runners container, which connects to the broker on port 5679.
+      N8N_RUNNERS_MODE: external
+      N8N_RUNNERS_AUTH_TOKEN: "${N8N_RUNNERS_AUTH_TOKEN:?provision.sh writes it from Parameter Store}"
+      N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
+    volumes:
+      - type: bind
+        source: /var/lib/lendloop/n8n
+        target: /home/node/.n8n
+        bind:
+          create_host_path: false
+    # /healthz answers as soon as n8n is listening, while the database is still being set up. The
+    # readiness check answers 200 only when n8n can take work, so "healthy" means ready. The first start
+    # on a small instance runs all the database migrations: it takes minutes.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:5678/healthz/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 180s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # No healthcheck: the image's tools are not known well enough to write one that cannot fail for the wrong
+  # reason. n8n shows a runner that has not connected the first time a Code step runs.
+  runners:
+    image: n8nio/runners:3.5.5
+    restart: unless-stopped
+    mem_limit: 512m
+    depends_on:
+      n8n:
+        condition: service_healthy
+    environment:
+      N8N_RUNNERS_TASK_BROKER_URI: http://n8n:5679
+      N8N_RUNNERS_AUTH_TOKEN: "${N8N_RUNNERS_AUTH_TOKEN:?provision.sh writes it from Parameter Store}"
+      # Keeps the runner running: by default it stops after 15 s idle, and the next webhook waits for it to start.
+      N8N_RUNNERS_AUTO_SHUTDOWN_TIMEOUT: "0"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      n8n:
+        condition: service_healthy
+    # The only published ports of the host. Port 80 answers the certificate checks and redirects to https;
+    # nothing else is served on it. The security group decides who may reach 443.
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Caddy's certificates and its account with the certificate authority: a replaced instance must not ask again.
+      - type: bind
+        source: /var/lib/lendloop/caddy/data
+        target: /data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
