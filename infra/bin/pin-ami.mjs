@@ -4,7 +4,8 @@
 //
 // Run on purpose, never by CI. Nothing here changes anything in AWS: it calls `aws ssm get-parameter`
 // on a public Amazon parameter. The stack takes the id from ami.json, so a deploy never picks up a
-// newer image by itself: a new AMI replaces the instance and deletes its database. The AMI id is
+// newer image by itself: a new AMI replaces the instance (the data volume, with the database on it,
+// is kept and taken over by the new one), so it is done on purpose. The AMI id is
 // not a secret.
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";

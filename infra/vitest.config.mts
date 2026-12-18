@@ -5,7 +5,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     name: "infra",
-    include: ["test/**/*.test.ts"],
+    include: ["test/**/*.test.ts", "test/**/*.test.mjs"],
     environment: "node",
     // Staging the bundle asset and synthesizing the stack take a few seconds on a slow machine.
     testTimeout: 60_000,
