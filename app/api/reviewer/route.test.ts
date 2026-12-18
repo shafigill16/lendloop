@@ -45,8 +45,9 @@ function visit(code: string | null, address: string = freshAddress()) {
 const headersOf = (response: Response) => Object.fromEntries(response.headers);
 
 // Everything the route writes to the console is held back and kept, so a test can say what a log
-// would have held. `consoleError` is the one the route is expected to use.
+// would have held. `consoleError` and `consoleInfo` are the two the route is expected to use.
 let consoleError: MockInstance;
+let consoleInfo: MockInstance;
 let everyConsoleMethod: MockInstance[];
 const logged = () =>
   everyConsoleMethod.flatMap((spy) =>
@@ -63,10 +64,11 @@ beforeEach(() => {
   clerk.createSignInToken.mockResolvedValue({ token: TOKEN });
   vi.mocked(clerkClient).mockClear();
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  consoleInfo = vi.spyOn(console, "info").mockImplementation(() => {});
   everyConsoleMethod = [
     consoleError,
+    consoleInfo,
     vi.spyOn(console, "log").mockImplementation(() => {}),
-    vi.spyOn(console, "info").mockImplementation(() => {}),
     vi.spyOn(console, "warn").mockImplementation(() => {}),
     vi.spyOn(console, "debug").mockImplementation(() => {}),
   ];
@@ -338,14 +340,80 @@ describe("the console", () => {
     expect(everything).not.toContain(TOKEN);
     expect(everything).not.toContain("w".repeat(40));
     expect(everything).not.toContain("/api/reviewer");
+    // Nor who asked, nor which account it signs in as.
+    expect(everything).not.toContain("203.0.113.");
+    expect(everything).not.toContain(USER_ID);
+  });
+});
+
+// What the server keeps of a use of the link itself, apart from the audit row that the accept page
+// writes from the browser: one fixed line each time a token is issued, so a token that is redeemed
+// without the page ever running still leaves a trace in the logs of the host. It holds nothing
+// about the request.
+const ISSUED_LINE = "reviewer link: a sign-in token was issued";
+
+describe("the line it writes when it issues a token", () => {
+  test("is one fixed line, as the only argument and the only output", async () => {
+    await visit(CODE);
+
+    expect(consoleInfo).toHaveBeenCalledExactlyOnceWith(ISSUED_LINE);
+    expect(logged()).toEqual([ISSUED_LINE]);
   });
 
-  test("stays quiet on an ordinary request, a refusal and a request over the limit", async () => {
+  test("is written once for each token issued: ten issued, ten lines, and the refused eleventh adds none", async () => {
     const address = freshAddress();
     for (let i = 0; i < 11; i += 1) await visit(CODE, address);
-    await visit("w".repeat(40));
+
+    expect(clerk.createSignInToken).toHaveBeenCalledTimes(10);
+    expect(logged()).toEqual(Array<string>(10).fill(ISSUED_LINE));
+  });
+
+  test("is the same line whoever asks, whatever the account and whatever the token", async () => {
+    vi.stubEnv("REVIEWER_USER_ID", "user_other");
+    clerk.createSignInToken.mockResolvedValue({ token: "q".repeat(60) });
+
+    await visit(CODE, "198.51.100.77");
+
+    expect(logged()).toEqual([ISSUED_LINE]);
+    const line = logged().join("\n");
+    for (const left of [CODE, "q".repeat(60), "user_other", "198.51.100.77", "/api/reviewer"]) {
+      expect(line).not.toContain(left);
+    }
+  });
+
+  test("is not written for a refusal of any kind", async () => {
+    await visit("w".repeat(40)); // wrong
+    await visit(null); // no code
+    await visit(""); // empty code
+    vi.stubEnv("REVIEWER_LINK_EXPIRES", "2026-12-19T12:00:00.000Z");
+    await visit(CODE); // ended
+    vi.stubEnv("REVIEWER_LINK_EXPIRES", ENDS);
+    vi.stubEnv("REVIEWER_LINK_CODE", "c".repeat(31));
+    await visit("c".repeat(31)); // code too short, so off
+    vi.stubEnv("REVIEWER_LINK_CODE", CODE);
+    const address = freshAddress();
+    for (let i = 0; i < 10; i += 1) await visit("w".repeat(40), address);
+    await visit(CODE, address); // over the limit
 
     expect(logged()).toEqual([]);
+    expect(clerk.createSignInToken).not.toHaveBeenCalled();
+  });
+
+  test("is not written when Clerk cannot make the token: the failure line is all there is", async () => {
+    clerk.createSignInToken.mockRejectedValue(new Error("down"));
+
+    await visit(CODE);
+
+    expect(consoleInfo).not.toHaveBeenCalled();
+    expect(consoleError).toHaveBeenCalledTimes(1);
+  });
+
+  test("is not written when Clerk answers with no token", async () => {
+    clerk.createSignInToken.mockResolvedValue({});
+
+    await visit(CODE);
+
+    expect(consoleInfo).not.toHaveBeenCalled();
   });
 });
 

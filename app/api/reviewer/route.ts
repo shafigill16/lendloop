@@ -63,6 +63,12 @@ export async function GET(request: NextRequest): Promise<Response> {
     });
     if (!token) throw new Error("no token");
 
+    // The server's own trace of a use of the link: one fixed line for each token issued. The audit
+    // row is written from the browser, after sign-in, so a token redeemed without the accept page
+    // would leave no row; this line is what such a use leaves. It says nothing about the request: no
+    // code, no token, no address and no user id.
+    console.info("reviewer link: a sign-in token was issued");
+
     // A relative address, so where it leads does not depend on what host the server believes it
     // has. The token is the only thing in it.
     return new Response(null, {
