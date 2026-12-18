@@ -498,10 +498,17 @@ const LIVE_SIGNING_ORDER = [TO_LENDLOOP_SECRET, TO_N8N_SECRET]; // Convex accept
 // process.exit or by an interrupt that ends in process.exit, removes it in the exit handler.
 const secretFolders = new Set();
 let secretExitHook = false;
+
+// Removes a folder, and tries again (five times, a tenth of a second longer each time) when something holds it:
+// on Windows a virus scanner or an indexer can have a file open for a moment, and rm then fails with EBUSY or EPERM.
+export function removeSecretFolder(folder, rm = rmSync) {
+  rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 function removeSecretFolders() {
   for (const folder of secretFolders) {
     try {
-      rmSync(folder, { recursive: true, force: true });
+      removeSecretFolder(folder);
     } catch {
       // Nothing more can be done as the program ends.
     }
@@ -509,8 +516,10 @@ function removeSecretFolders() {
   secretFolders.clear();
 }
 
-// Calls `work` with the path of a file that holds `value` (no line end added), and removes the file after.
-export function withSecretFile(value, work) {
+// Calls `work` with the path of a file that holds `value` (no line end added), and removes the file after. A folder
+// that cannot be removed is a warning that names it (never the value) and not a failure: the work was done, and its
+// result, or its own error, is what comes back. The folder stays on the list for the exit handler to try again.
+export function withSecretFile(value, work, { remove = removeSecretFolder, warn = console.error } = {}) {
   if (!secretExitHook) {
     secretExitHook = true;
     process.on("exit", removeSecretFolders);
@@ -522,8 +531,12 @@ export function withSecretFile(value, work) {
     writeFileSync(file, value, { flag: "wx", mode: 0o600 });
     return work(file);
   } finally {
-    rmSync(folder, { recursive: true, force: true });
-    secretFolders.delete(folder);
+    try {
+      remove(folder);
+      secretFolders.delete(folder);
+    } catch {
+      warn(`could not remove the folder ${folder}, which holds a value of this run: delete it yourself if it is still there after this ends`);
+    }
   }
 }
 
@@ -531,7 +544,7 @@ export function withSecretFile(value, work) {
 // value in a file that is gone when the call is over, so it is on no command line; the names and the
 // settings of the call are, and none of those is a secret. `secrets` is a list that errors are cleaned of: it
 // may grow after this is made.
-export function awsParameterStore({ profile, region, command = "aws", commandArgs = [], secrets = [] }) {
+export function awsParameterStore({ profile, region, command = "aws", commandArgs = [], secrets = [], remove, warn }) {
   const run = (args, hide = []) =>
     runProgram(command, [...commandArgs, ...args, "--profile", profile, "--region", region], {
       secrets: [...secrets, ...hide],
@@ -565,9 +578,13 @@ export function awsParameterStore({ profile, region, command = "aws", commandArg
     // refuses tags on a replacement).
     put({ name, value, type, overwrite }) {
       const mode = overwrite ? ["--overwrite"] : ["--no-overwrite", "--tags", "Key=Project,Value=lendloop"];
-      withSecretFile(value, (file) => {
-        run(["ssm", "put-parameter", "--name", name, "--type", type, "--value", `file://${file}`, ...mode], [value]);
-      });
+      withSecretFile(
+        value,
+        (file) => {
+          run(["ssm", "put-parameter", "--name", name, "--type", type, "--value", `file://${file}`, ...mode], [value]);
+        },
+        { remove, warn },
+      );
     },
   };
 }

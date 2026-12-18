@@ -20,6 +20,7 @@ import {
   parseEnv,
   parseLiveSecretsArgs,
   redact,
+  removeSecretFolder,
   renderEnv,
   renderWorkflow,
   rotate,
@@ -1877,6 +1878,55 @@ describe("awsParameterStore", () => {
       expect(error.message).not.toContain(SIGN_OUT);
     });
 
+    test("a value file that cannot be removed is a warning naming the folder, and the put still counts as done", () => {
+      const before = leftoverSecretFolders();
+      const warnings = [];
+      const remove = () => {
+        throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      };
+
+      store({ remove, warn: (line) => warnings.push(line) }).put({
+        name: at("N8N_ENCRYPTION_KEY"),
+        value: SIGN_IN,
+        type: "SecureString",
+        overwrite: false,
+      });
+
+      expect(aws.store()[at("N8N_ENCRYPTION_KEY")].value).toBe(SIGN_IN);
+      const left = leftoverSecretFolders().filter((name) => !before.includes(name));
+      expect(left).toHaveLength(1);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(left[0]);
+      expect(warnings[0]).not.toContain(SIGN_IN);
+      expect(warnings[0]).not.toContain(at("N8N_ENCRYPTION_KEY") + SIGN_IN);
+      for (const name of left) rmSync(path.join(tmpdir(), name), { recursive: true, force: true });
+    });
+
+    test("a failed command line still reports its own failure when the folder cannot be removed either", () => {
+      process.env.FAKE_AWS_FAIL = "put";
+      const before = leftoverSecretFolders();
+      const warnings = [];
+      let error;
+      try {
+        store({
+          remove: () => {
+            throw new Error("EBUSY: resource busy or locked");
+          },
+          warn: (line) => warnings.push(line),
+        }).put({ name: at("OPERATOR_EMAIL"), value: SIGN_IN, type: "String", overwrite: false });
+      } catch (caught) {
+        error = caught;
+      }
+
+      expect(error.message).toContain("AccessDenied");
+      expect(error.message).not.toContain("EBUSY");
+      expect(error.message).not.toContain(SIGN_IN);
+      expect(warnings).toHaveLength(1);
+      for (const name of leftoverSecretFolders().filter((one) => !before.includes(one))) {
+        rmSync(path.join(tmpdir(), name), { recursive: true, force: true });
+      }
+    });
+
     test("says so when the AWS command line is not there", () => {
       expect(() =>
         awsParameterStore({ profile: "p", region: "us-east-1", command: "lendloop-no-such-aws" }).put({
@@ -1946,6 +1996,85 @@ describe("withSecretFile", () => {
     ).toThrow("the command failed");
     expect(existsSync(file)).toBe(false);
     expect(existsSync(path.dirname(file))).toBe(false);
+  });
+
+  test("a folder that cannot be removed is a warning that names it and never the value, and the work's result stands", () => {
+    const warnings = [];
+    let folder;
+    const result = withSecretFile(
+      SIGN_IN,
+      (file) => {
+        folder = path.dirname(file);
+        return "done";
+      },
+      {
+        remove: () => {
+          throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+        },
+        warn: (line) => warnings.push(line),
+      },
+    );
+
+    expect(result).toBe("done");
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(folder);
+    expect(warnings[0]).not.toContain(SIGN_IN);
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  test("the error of the work comes through when the folder cannot be removed either, with the warning beside it", () => {
+    const warnings = [];
+    let folder;
+    expect(() =>
+      withSecretFile(
+        SIGN_IN,
+        (file) => {
+          folder = path.dirname(file);
+          throw new Error("the command failed");
+        },
+        {
+          remove: () => {
+            throw new Error("EBUSY");
+          },
+          warn: (line) => warnings.push(line),
+        },
+      ),
+    ).toThrow("the command failed");
+    expect(warnings).toHaveLength(1);
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  test("a folder that stays is tried again as the program ends", () => {
+    const script =
+      `import { existsSync } from "node:fs";\n` +
+      `import { withSecretFile } from ${JSON.stringify(pathToFileURL(SCRIPT).href)};\n` +
+      `let folder;\n` +
+      `withSecretFile("v", (file) => { folder = file; }, { remove: () => { throw new Error("busy"); }, warn: () => {} });\n` +
+      `console.log(folder);\n` +
+      `console.log(existsSync(folder) ? "still there" : "gone");`;
+
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+
+    expect(result.status).toBe(0);
+    const [file, state] = result.stdout.trim().split("\n");
+    expect(state).toBe("still there");
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(path.dirname(file))).toBe(false);
+  });
+
+  describe("removeSecretFolder", () => {
+    test("asks to try again: five times, with a pause, which is what a scanner or an indexer holding the file needs", () => {
+      const calls = [];
+      removeSecretFolder("some-folder", (...args) => calls.push(args));
+      expect(calls).toEqual([["some-folder", { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }]]);
+    });
+
+    test("removes a real folder", () => {
+      const folder = mkdtempSync(path.join(tmpdir(), "lendloop-remove-"));
+      writeFileSync(path.join(folder, "value"), "x");
+      removeSecretFolder(folder);
+      expect(existsSync(folder)).toBe(false);
+    });
   });
 
   test("writes the value as it is, with no line end added", () => {
