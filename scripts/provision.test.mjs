@@ -686,9 +686,11 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       expect(sweeps(run).length).toBeGreaterThanOrEqual(2);
     });
 
+    // HUP is what a closed Session Manager window sends to the shell.
     test.each([
       ["TERM", 143],
       ["INT", 130],
+      ["HUP", 129],
     ])("a %s during the import ends the script with %i and removes the copy", async (signal, status) => {
       const run = await provision({ stub: { STUB_SIGNAL: signal } });
       expect(run.status).toBe(status);

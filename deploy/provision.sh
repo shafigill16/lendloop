@@ -122,11 +122,13 @@ docker compose up -d --wait --wait-timeout 900
 step "n8n credentials and workflows"
 n8n() { docker compose exec -T n8n n8n "$@" < /dev/null; }
 # The credentials only ever exist in the container, as /tmp/in-*.json. However this script ends (an exit, Ctrl-C,
-# a kill) they are removed, and a run that was killed hard leaves them for the next one to remove first.
+# a kill, a Session Manager window that is closed) they are removed, and a run that was killed hard leaves them
+# for the next one to remove first.
 sweep() { docker compose exec -T n8n sh -c 'rm -f /tmp/in-*.json' < /dev/null; }
 trap 'sweep || true' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 sweep
 put() {
   local f=/tmp/in-$$.json rc=0
