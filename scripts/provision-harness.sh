@@ -107,6 +107,10 @@ aws() {
       ;;
     "ssm get-parameters-by-path")
       [ -z "${STUB_PARAMS_FAIL:-}" ] || return 1
+      if [ "$(bump params)" -le "${STUB_PARAMS_FAILS:-0}" ]; then
+        echo "could not connect to the endpoint URL" >&2
+        return 1
+      fi
       cat "$SANDBOX/params.tsv"
       ;;
     *)
@@ -146,6 +150,12 @@ docker() {
       shift 3 # exec -T n8n
       case "$1" in
         sh)
+          case "$3" in
+            *"rm -f /tmp/in-"*)
+              rm -f "$SANDBOX"/container/tmp/in-*.json
+              return 0
+              ;;
+          esac
           local file=${*: -1}
           mkdir -p "$SANDBOX/container$(dirname "$file")"
           cat > "$SANDBOX/container$file"
@@ -174,6 +184,7 @@ docker() {
               fi
               mkdir -p "$SANDBOX/imports"
               cp "$SANDBOX/container${3#--input=}" "$SANDBOX/imports/$(bump imports)-${2#import:}.json"
+              [ -z "${STUB_SIGNAL:-}" ] || kill -"$STUB_SIGNAL" "$$"
               ;;
             publish:workflow) ;;
             *) return 99 ;;
@@ -186,6 +197,8 @@ docker() {
   esac
 }
 
+# The script honours LENDLOOP_ROOT only when it is told that this is a test as well.
+export LENDLOOP_TEST_HARNESS=1
 # shellcheck disable=SC1090
 . "$SCRIPT"
 echo "HARNESS: the script ran to its end"

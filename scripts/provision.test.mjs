@@ -164,8 +164,12 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
   // Runs the script once. `parameters` is what Parameter Store holds (a name is dropped when its value is
   // undefined), `stub` the STUB_* settings of the harness, `userData: false` runs it as a later run by hand
   // would, with none of the variables the user data exports, and `sandbox` runs it again in the same place.
-  async function provision({ parameters = PARAMETERS, stub = {}, userData = true, userDataEnv = {}, sandbox, device = true, blank = true } = {}) {
+  async function provision({ parameters = PARAMETERS, stub = {}, userData = true, userDataEnv = {}, sandbox, device = true, blank = true, containerFiles = {} } = {}) {
     const home = sandbox ?? path.join(work, `run-${++counter}`);
+    for (const [name, text] of Object.entries(containerFiles)) {
+      mkdirSync(path.dirname(path.join(home, "container", name)), { recursive: true });
+      writeFileSync(path.join(home, "container", name), text);
+    }
     const rootDir = path.join(home, "root");
     mkdirSync(path.join(rootDir, "dev", "disk", "by-id"), { recursive: true });
     // A volume that was just made reads as zeros; the script looks at its first megabyte before it formats it.
@@ -372,8 +376,9 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
 
     test("leaves no copy of the credentials or the workflows in the n8n container", () => {
       expect(leftInContainer(run)).toEqual([]);
-      expect(run.called(/ rm -f /).length).toBe(run.called(/ sh -c /).length);
-      expect(run.called(/ sh -c /)).toHaveLength(4);
+      // Four copies are written (the credentials and the three workflows), and each is removed by name.
+      expect(run.called(/ sh -c umask 077; cat/)).toHaveLength(4);
+      expect(run.called(/ rm -f \/tmp\/in-\d+\.json$/)).toHaveLength(4);
     });
 
     test("never shows a secret or a setting: not in its output, and not on any command line it ran", () => {
@@ -497,6 +502,20 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       expect(run.status).not.toBe(0);
       expect(run.called(/^aws ssm get-parameters-by-path /).length).toBeGreaterThan(1);
       expect(run.called(/^docker compose up/)).toEqual([]);
+    });
+
+    test("and it says that the read failed, not that a parameter is missing", async () => {
+      const run = await provision({ stub: { STUB_PARAMS_FAIL: "1" } });
+      expect(run.output).toMatch(/failed during: settings/);
+      expect(run.output).not.toMatch(/missing or empty/);
+      expect(run.has(`${APP}/.env`)).toBe(false);
+    });
+
+    test("a read that fails twice and then works goes on with what it read", async () => {
+      const run = await provision({ stub: { STUB_PARAMS_FAILS: "2" } });
+      expect(run.status).toBe(0);
+      expect(run.called(/^aws ssm get-parameters-by-path /)).toHaveLength(3);
+      expect(parseEnv(run.read(`${APP}/.env`)).POSTGRES_PASSWORD).toBe(PARAMETERS.POSTGRES_PASSWORD);
     });
 
     test("a bundle that never downloads: gives up after a number of tries, and starts nothing", async () => {
@@ -636,6 +655,94 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       const run = await provision({ stub: { STUB_RM_FAIL: "1" } });
       expect(run.status).not.toBe(0);
       expect(run.called(/publish:workflow/)).toEqual([]);
+    });
+  });
+
+  // The credentials JSON is only ever a file named /tmp/in-*.json in the n8n container. A run that is killed
+  // leaves it there with both signing secrets in it, so the next run removes it first, and every way this one
+  // ends (an exit, Ctrl-C, a kill) removes it again.
+  describe.concurrent("the copy of the credentials in the container", () => {
+    const sweeps = (run) => run.called(/rm -f \/tmp\/in-\*\.json/);
+
+    test("left by an earlier run that was killed is removed before anything is imported", async () => {
+      const run = await provision({ containerFiles: { "tmp/in-4242.json": "left over from a killed run" } });
+      expect(run.status).toBe(0);
+      expect(leftInContainer(run)).toEqual([]);
+      expect(run.index(/rm -f \/tmp\/in-\*\.json/)).toBeGreaterThanOrEqual(0);
+      expect(run.index(/rm -f \/tmp\/in-\*\.json/)).toBeLessThan(run.index(/import:credentials/));
+    });
+
+    test("is removed again when the script ends, which a script that failed leaves to this", async () => {
+      const run = await provision({ stub: { STUB_RM_FAIL: "1" } });
+      expect(run.status).not.toBe(0);
+      expect(sweeps(run).length).toBeGreaterThanOrEqual(2);
+      expect(leftInContainer(run)).toEqual([]);
+    });
+
+    test("is removed again after a script that ends well, and the end still reports success", async () => {
+      const run = await provision();
+      expect(run.status).toBe(0);
+      expect(run.reachedTheEnd).toBe(true);
+      expect(sweeps(run).length).toBeGreaterThanOrEqual(2);
+    });
+
+    test.each([
+      ["TERM", 143],
+      ["INT", 130],
+    ])("a %s during the import ends the script with %i and removes the copy", async (signal, status) => {
+      const run = await provision({ stub: { STUB_SIGNAL: signal } });
+      expect(run.status).toBe(status);
+      expect(run.reachedTheEnd).toBe(false);
+      expect(run.called(/publish:workflow/)).toEqual([]);
+      expect(sweeps(run).length).toBeGreaterThanOrEqual(2);
+      expect(leftInContainer(run)).toEqual([]);
+    });
+
+    test("is not swept at all by a script that stopped before the containers were up", async () => {
+      const run = await provision({ stub: { STUB_PARAMS_FAIL: "1" } });
+      expect(run.status).not.toBe(0);
+      expect(sweeps(run)).toEqual([]);
+    });
+  });
+
+  // LENDLOOP_ROOT moves every path the script touches (the swap file, fstab, the data mount, the bundle). It is
+  // there for the tests, so the script honours it only when a second variable says that this is one.
+  describe.concurrent("LENDLOOP_ROOT", () => {
+    const direct = async (env) => {
+      const root = path.join(work, `direct-${++counter}`);
+      mkdirSync(root, { recursive: true });
+      const result = await runBash(
+        [posix(PROVISION)],
+        childEnv({ BUNDLE_S3_URI: "", AWS_REGION: "", DATA_VOLUME_ID: "", LENDLOOP_ROOT: posix(root), ...env }),
+      );
+      return { ...result, output: `${result.stdout}${result.stderr}`, root };
+    };
+
+    test("on its own is refused before the script does anything, and says why", async () => {
+      const run = await direct({});
+      expect(run.status).not.toBe(0);
+      expect(run.output).toMatch(/LENDLOOP_ROOT.*tests only/);
+      expect(run.output).not.toMatch(/lendloop: /);
+      expect(readdirSync(run.root)).toEqual([]);
+    });
+
+    test("with the test variable set to nothing is refused too", async () => {
+      const run = await direct({ LENDLOOP_TEST_HARNESS: "" });
+      expect(run.status).not.toBe(0);
+      expect(run.output).toMatch(/LENDLOOP_ROOT.*tests only/);
+    });
+
+    test("set to nothing is the same as not set: the script goes on to its own checks", async () => {
+      const run = await direct({ LENDLOOP_ROOT: "" });
+      expect(run.status).not.toBe(0);
+      expect(run.output).not.toMatch(/tests only/);
+      expect(run.output).toMatch(/BUNDLE_S3_URI/);
+    });
+
+    test("with the test variable as well it is honoured (every harness run does that)", async () => {
+      const run = await provision();
+      expect(run.status).toBe(0);
+      expect(run.has(`${APP}/.env`)).toBe(true);
     });
   });
 });

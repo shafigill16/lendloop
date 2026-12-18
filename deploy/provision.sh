@@ -9,7 +9,10 @@ set -Eeuo pipefail
 set +x
 umask 022
 export HOME=${HOME:-/root}
-R=${LENDLOOP_ROOT:-} # empty on the instance; the tests point it at a scratch folder
+# LENDLOOP_ROOT moves every path below. It is empty on the instance, and the tests point it at a scratch folder
+# and say so with LENDLOOP_TEST_HARNESS: set alone it would move the swap file, fstab and the data mount.
+R=${LENDLOOP_ROOT:-}
+[ -z "$R" ] || [ -n "${LENDLOOP_TEST_HARNESS:-}" ] || { echo "LENDLOOP_ROOT is for the tests only: refusing to move this host's paths" >&2; exit 1; }
 APP=$R/opt/lendloop DATA=$R/var/lib/lendloop CTX=$R/etc/lendloop.env FSTAB=$R/etc/fstab SWAP=$R/swapfile
 COMPOSE_VERSION=v5.8.1
 COMPOSE_SHA256=e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce
@@ -93,7 +96,10 @@ cd "$APP"
 
 step "settings"
 declare -A P
-while IFS=$'\t' read -r k v; do P[${k##*/}]=$v; done < <(retry aws ssm get-parameters-by-path --path "$PARAMETER_PATH" --with-decryption --query 'Parameters[].[Name,Value]' --output text)
+# The call is captured first, so that a failed read is the failure of this step and not a parameter that looks missing.
+out=$(retry aws ssm get-parameters-by-path --path "$PARAMETER_PATH" --with-decryption --query 'Parameters[].[Name,Value]' --output text)
+while IFS=$'\t' read -r k v; do [ -z "$k" ] || P[${k##*/}]=$v; done <<< "$out"
+unset out
 for n in $NAMES; do
   v=${P[$n]:-}
   [ -n "$v" ] || { echo "parameter $PARAMETER_PATH$n is missing or empty" >&2; exit 1; }
@@ -115,6 +121,13 @@ docker compose up -d --wait --wait-timeout 900
 # Nothing is written on this disk, and n8n's own output is withheld because it can hold the secrets.
 step "n8n credentials and workflows"
 n8n() { docker compose exec -T n8n n8n "$@" < /dev/null; }
+# The credentials only ever exist in the container, as /tmp/in-*.json. However this script ends (an exit, Ctrl-C,
+# a kill) they are removed, and a run that was killed hard leaves them for the next one to remove first.
+sweep() { docker compose exec -T n8n sh -c 'rm -f /tmp/in-*.json' < /dev/null; }
+trap 'sweep || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+sweep
 put() {
   local f=/tmp/in-$$.json rc=0
   docker compose exec -T n8n sh -c 'umask 077; cat > "$0"' "$f" || rc=1
