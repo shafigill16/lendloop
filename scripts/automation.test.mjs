@@ -1524,6 +1524,44 @@ describe("runLiveSecrets", () => {
     expect(calls[0]).toEqual(["list", LIVE_PATH]);
   });
 
+  describe("what it says at the end", () => {
+    test("the last line names the region the parameters went to, and that the instance must read the same one", () => {
+      const { lines } = runLive();
+      const last = lines.at(-1);
+      expect(last).toContain(LIVE_SETTINGS.region);
+      expect(last).toMatch(/instance/i);
+      expect(last).toMatch(/ami\.json|stack/);
+    });
+
+    test("the last line names the region of a rotation too", () => {
+      const { lines } = runLive({ rotateSigning: true, existing: LIVE_ALL.map(at) });
+      expect(lines.at(-1)).toContain(LIVE_SETTINGS.region);
+    });
+
+    test("the region is the one that was given, not a default", () => {
+      const { lines } = runLive({ settings: { ...LIVE_SETTINGS, region: "eu-west-2" } });
+      expect(lines.at(-1)).toContain("eu-west-2");
+      expect(lines.join("\n")).not.toContain("us-east-1");
+    });
+
+    test("a first run says how to change the three plain settings later, with names and no value", () => {
+      const { lines, store } = runLive();
+      const said = lines.join("\n");
+      for (const name of LIVE_SETTING_NAMES) expect(said).toContain(name);
+      expect(said).toContain("--overwrite");
+      expect(said).toContain("provision.sh");
+      expect(said).toContain(LIVE_SETTINGS.profile);
+      for (const value of store.values()) expect(said).not.toContain(value);
+    });
+
+    test("a rotation does not repeat that, and does not name the other parameters", () => {
+      const { lines } = runLive({ rotateSigning: true, existing: LIVE_ALL.map(at) });
+      const said = lines.join("\n");
+      expect(said).not.toContain("--overwrite");
+      for (const name of LIVE_SETTING_NAMES) expect(said).not.toContain(name);
+    });
+  });
+
   test("prints the names it wrote and never a value, not even a setting", () => {
     const { lines, store, hidden } = runLive();
     const said = lines.join("\n");

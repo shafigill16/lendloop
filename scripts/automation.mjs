@@ -770,7 +770,13 @@ export function runLiveSecrets({
     log("Until then n8n and Convex refuse each other's calls, and Convex tries again.");
   } else {
     log("The Resend key is not handled here: paste it into the Resend API credential in the n8n editor.");
+    log(
+      `To change ${LIVE_SETTING_NAMES.join(", ")} later, put the new text over the parameter (aws ssm put-parameter --overwrite --type String ` +
+        `--name ${LIVE_PARAMETER_PATH}<NAME> --value file://<file> --profile ${settings.profile} --region ${settings.region}), ` +
+        "then run sudo bash /opt/lendloop/provision.sh on the instance in Session Manager.",
+    );
   }
+  log(`Region: ${settings.region}. The instance reads Parameter Store in the region of its stack (infra/ami.json): they must be the same.`);
 }
 
 // `live-secrets` as the command line runs it. `makeSsm` and `makeConvexSetter` make the two places the
