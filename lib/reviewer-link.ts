@@ -4,7 +4,8 @@ import { createHash, timingSafeEqual } from "node:crypto";
 // they can be tested without a server; app/api/reviewer/route.ts does the rest.
 //
 //   REVIEWER_LINK_CODE     a random code of 32 characters or more: the only secret in the link
-//   REVIEWER_LINK_EXPIRES  an ISO 8601 date and time with a zone, "2026-12-31T23:59:59Z": when it ends
+//   REVIEWER_LINK_EXPIRES  an ISO 8601 date and time with a zone, "2026-12-31T23:59:59Z": when it
+//                          ends, at most 90 days from now (a link set further out is off)
 //   REVIEWER_USER_ID       the Clerk id of the demo account the link signs in as
 //
 // The route reads them when each request comes in, not once when the server starts, so within one
@@ -28,16 +29,49 @@ export const MIN_CODE_LENGTH = 32;
 // Spaces and line breaks around a value pasted into a dashboard go unseen, so they are not part of it.
 const clean = (value: string | undefined): string => (value ?? "").trim();
 
+// The furthest ahead a link may be set to end. A link is meant to be short-lived, so one that ends
+// later than this is taken for a mistake (a year typed wrong, a far-off placeholder left in) and
+// counts as off.
+export const MAX_HORIZON_DAYS = 90;
+const MAX_HORIZON_MS = MAX_HORIZON_DAYS * 24 * 60 * 60 * 1000;
+
 // An ISO 8601 date and time with a zone: "2026-12-31T23:59:59Z" or "2026-12-31T23:59:59+05:00".
 // A date on its own, or a time with no zone, is not read: each would mean another moment on another
 // machine, and a link that ends at the wrong moment is worse than one that is plainly off.
+// The groups are year, month, day, hour, minute, second, and the zone's hours and minutes.
 const END_FORMAT =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
 
-// The end date in milliseconds, or null when it is missing or cannot be read.
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const isLeapYear = (year: number) =>
+  (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+
+// Whether what was typed is a moment that exists. Date.parse reads 2026-02-30 as 2 March and
+// 24:00 as the next day's 00:00, so a typo would end the link on a day nobody typed; here a day
+// has to be in its month (29 February only in a leap year), the time has to be 00:00:00 to
+// 23:59:59, and a zone has to be at most 23:59 from UTC.
+function isRealMoment(typed: RegExpExecArray): boolean {
+  const [year, month, day, hour, minute, second, zoneHour, zoneMinute] = typed
+    .slice(1)
+    .map((part) => (part === undefined ? 0 : Number(part)));
+  if (month < 1 || month > 12) return false;
+  const daysInMonth = month === 2 && isLeapYear(year) ? 29 : DAYS_IN_MONTH[month - 1];
+  return (
+    day >= 1 &&
+    day <= daysInMonth &&
+    hour <= 23 &&
+    minute <= 59 &&
+    second <= 59 &&
+    zoneHour <= 23 &&
+    zoneMinute <= 59
+  );
+}
+
+// The end date in milliseconds, or null when it is missing, cannot be read or is not a real moment.
 function endOf(expires: string | undefined): number | null {
   const text = clean(expires);
-  if (!END_FORMAT.test(text)) return null;
+  const typed = END_FORMAT.exec(text);
+  if (typed === null || !isRealMoment(typed)) return null;
   const at = Date.parse(text);
   return Number.isNaN(at) ? null : at;
 }
@@ -71,7 +105,9 @@ export function checkReviewerRequest(input: {
   if (
     configured.length < MIN_CODE_LENGTH ||
     clean(input.env.userId) === "" ||
-    endsAt === null
+    endsAt === null ||
+    // Further out than the horizon. A time that is not a date (NaN) is not, and is dealt with below.
+    endsAt - input.now.getTime() > MAX_HORIZON_MS
   ) {
     return "off";
   }

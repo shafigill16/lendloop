@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import {
   checkReviewerRequest,
+  MAX_HORIZON_DAYS,
   readReviewerEnv,
   type ReviewerEnv,
 } from "./reviewer-link";
@@ -78,9 +79,75 @@ describe("checkReviewerRequest", () => {
       expect(check(CODE, { expires })).toBe("off");
     });
 
+    // A date that is not on the calendar is not rolled on to another day, the way Date.parse does
+    // (it reads 2026-02-30 as 2 March): a typo must not keep the link on, or end it, on some other
+    // day than the one that was typed. Nor is "24:00", which is the next day's 00:00 written
+    // another way.
+    test.each([
+      "2026-02-30T00:00:00Z",
+      "2026-02-29T00:00:00Z", // 2026 is not a leap year
+      "2026-04-31T12:00:00Z",
+      "2026-06-31T12:00:00Z",
+      "2026-12-00T12:00:00Z",
+      "2026-12-32T12:00:00Z",
+      "2026-00-10T12:00:00Z",
+      "2026-13-10T12:00:00Z",
+      "2026-12-25T24:00:00Z",
+      "2026-12-25T23:60:00Z",
+      "2026-12-25T23:59:60Z",
+      "2026-12-25T10:00:00+24:00",
+      "2026-12-25T10:00:00+05:60",
+    ])("when the end date is not a real moment: %j", (expires) => {
+      expect(check(CODE, { expires })).toBe("off");
+    });
+
+    test("not when it is a real one: the last day of a month, and 29 February in a leap year", () => {
+      expect(check(CODE, { expires: "2026-12-31T23:59:59Z" })).toBe("ok");
+      const earlyFebruary = new Date("2028-02-20T00:00:00Z");
+      expect(check(CODE, { expires: "2028-02-29T12:00:00Z" }, earlyFebruary)).toBe("ok");
+      expect(check(CODE, { expires: "2028-02-30T12:00:00Z" }, earlyFebruary)).toBe("off");
+    });
+
     test("wins over expired and wrong", () => {
       const after = new Date(ENDS_MS + 1000);
       expect(check("b".repeat(40), { userId: undefined }, after)).toBe("off");
+    });
+  });
+
+  // A link is meant to be short-lived, so one that ends further than this from now is taken for a
+  // mistake (a year typed as 2036, a date left at its far-future default) and counts as off.
+  describe("the horizon", () => {
+    const DAY = 86_400_000;
+    const at = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
+
+    test("is 90 days", () => {
+      expect(MAX_HORIZON_DAYS).toBe(90);
+    });
+
+    test("allows an end date exactly 90 days from now, and not a millisecond more", () => {
+      expect(check(CODE, { expires: at(90 * DAY) })).toBe("ok");
+      expect(check(CODE, { expires: at(90 * DAY + 1) })).toBe("off");
+    });
+
+    test.each(["2027-06-01T00:00:00Z", "2030-01-01T00:00:00Z", "9999-12-31T23:59:59Z"])(
+      "makes a link that ends further out than that off: %s",
+      (expires) => {
+        expect(check(CODE, { expires })).toBe("off");
+      },
+    );
+
+    test("is measured from now, so a link set a little too far out comes into range as time passes", () => {
+      const expires = at(91 * DAY);
+      expect(check(CODE, { expires })).toBe("off");
+      expect(check(CODE, { expires }, new Date(NOW.getTime() + DAY))).toBe("ok");
+    });
+
+    test("gives the same answer to a wrong code: off, not wrong", () => {
+      expect(check("b".repeat(40), { expires: at(91 * DAY) })).toBe("off");
+    });
+
+    test("does not touch an end date in the past: that is still expired", () => {
+      expect(check(CODE, { expires: at(-DAY) })).toBe("expired");
     });
   });
 

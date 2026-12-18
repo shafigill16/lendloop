@@ -119,6 +119,12 @@ describe("a right code", () => {
     expect(headersOf(response).location).not.toContain(CODE);
   });
 
+  test("works for a link that ends exactly 90 days from now", async () => {
+    vi.stubEnv("REVIEWER_LINK_EXPIRES", "2027-03-20T12:00:00.000Z");
+
+    expect((await visit(CODE)).status).toBe(307);
+  });
+
   test("takes the user from the variable as it was set, without the spaces around it", async () => {
     vi.stubEnv("REVIEWER_USER_ID", ` ${USER_ID}\n`);
 
@@ -171,6 +177,21 @@ describe("anything else", () => {
       "a link with an end date that cannot be read",
       () => {
         vi.stubEnv("REVIEWER_LINK_EXPIRES", "next week");
+        return visit(CODE);
+      },
+    ],
+    [
+      "a link with an end date that is not on the calendar",
+      () => {
+        vi.stubEnv("REVIEWER_LINK_EXPIRES", "2027-02-30T00:00:00.000Z");
+        return visit(CODE);
+      },
+    ],
+    [
+      "a link that ends a millisecond over 90 days from now",
+      () => {
+        // 90 days after the fixed clock of these tests, 2026-12-20T12:00:00Z, is 2027-03-20T12:00:00Z.
+        vi.stubEnv("REVIEWER_LINK_EXPIRES", "2027-03-20T12:00:00.001Z");
         return visit(CODE);
       },
     ],
