@@ -31,6 +31,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      # The README, the deploy guide, the threat model and the decision records hold no secret, key shape or personal address.
+      - run: node scripts/check-docs.mjs
       # The committed n8n workflows hold no secret, no personal address and no pinned test data.
       - run: node scripts/check-n8n-exports.mjs
 
