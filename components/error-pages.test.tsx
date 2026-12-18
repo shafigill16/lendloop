@@ -4,6 +4,7 @@ import type { ReactElement, ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test, vi } from "vitest";
 import ErrorPage from "@/app/error";
+import { ErrorReporter } from "@/components/ErrorReporter";
 import NotFoundPage from "@/app/not-found";
 
 // The page as markup, and as the words a person would read in it.
@@ -61,6 +62,15 @@ describe("the error page", () => {
     expect(html).not.toContain("ECONNREFUSED");
     expect(html).not.toContain("abc123");
     expect(html).not.toContain("1234567890");
+  });
+
+  // The reporter sends the error to Sentry (only when a DSN is set); the page itself never shows it.
+  test("hands the error to the reporter", () => {
+    const error = new Error(SECRET);
+    const tree = ErrorPage({ error, retry: () => {} });
+    const reporters = findAll(tree, (element) => element.type === ErrorReporter);
+    expect(reporters).toHaveLength(1);
+    expect(reporters[0].props.error).toBe(error);
   });
 
   test("Try again runs the retry it was given", () => {

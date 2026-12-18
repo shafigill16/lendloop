@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { sentryOptions } from "./sentry-options";
+import { buildSentryOptions } from "./sentry-options";
+
+// Built from a stub DSN, not from the machine's environment.
+const sentryOptions = buildSentryOptions("https://publickey@o1.ingest.sentry.io/2");
 
 describe("sentryOptions", () => {
   it("switches user information off", () => {
@@ -60,8 +63,13 @@ describe("sentryOptions", () => {
     expect(typeof sentryOptions.beforeSendTransaction).toBe("function");
   });
 
-  it("has no DSN when NEXT_PUBLIC_SENTRY_DSN is unset (local and CI), so init is skipped", () => {
-    expect(process.env.NEXT_PUBLIC_SENTRY_DSN).toBeUndefined();
-    expect(sentryOptions.dsn).toBeUndefined();
+  it("has no DSN when none is given (local and CI), so init is skipped", () => {
+    expect(buildSentryOptions(undefined).dsn).toBeUndefined();
+    expect(buildSentryOptions("").dsn).toBeUndefined();
+  });
+
+  it("carries the DSN it is given, with the same personal data rules", () => {
+    expect(sentryOptions.dsn).toBe("https://publickey@o1.ingest.sentry.io/2");
+    expect(buildSentryOptions(undefined).dataCollection).toEqual(sentryOptions.dataCollection);
   });
 });
