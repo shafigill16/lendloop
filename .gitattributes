@@ -2,3 +2,7 @@
 # carriage return of a Windows line end as part of the last word on the line.
 *.sh text eol=lf
 deploy/** text eol=lf
+
+# Every other text file keeps plain line ends too, so a Windows checkout cannot turn a one-line change
+# into a whole-file diff.
+* text=auto eol=lf
