@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const { withSentryConfig } = vi.hoisted(() => ({
-  withSentryConfig: vi.fn((config: unknown, _options: unknown) => config),
+  withSentryConfig: vi.fn<(config: unknown, options: unknown) => unknown>((config) => config),
 }));
 vi.mock("@sentry/nextjs/config", () => ({ withSentryConfig }));
 
