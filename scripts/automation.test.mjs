@@ -2208,6 +2208,17 @@ describe("liveSecretsCommand, with stand-ins for the AWS and Convex command line
     for (const name of LIVE_ALL) expect(said).toContain(name);
   });
 
+  // The hint for changing a plain setting names a path that starts with a slash, which Git Bash rewrites into a
+  // Windows path before the AWS command sees it.
+  test("its hint for changing a plain setting warns that Git Bash rewrites the parameter path", () => {
+    const lines = [];
+    liveSecretsCommand(flagList(), deps(lines));
+    const hint = lines.find((line) => line.includes("put-parameter --overwrite"));
+    expect(hint).toBeDefined();
+    expect(hint).toContain("MSYS_NO_PATHCONV=1");
+    expect(hint).toContain("PowerShell");
+  });
+
   test("a second run changes nothing: every parameter stays as it was, nothing is put and Convex is not called", () => {
     seedAll();
     const first = aws.store();

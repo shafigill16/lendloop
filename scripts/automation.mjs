@@ -773,7 +773,8 @@ export function runLiveSecrets({
     log(
       `To change ${LIVE_SETTING_NAMES.join(", ")} later, put the new text over the parameter (aws ssm put-parameter --overwrite --type String ` +
         `--name ${LIVE_PARAMETER_PATH}<NAME> --value file://<file> --profile ${settings.profile} --region ${settings.region}), ` +
-        "then run sudo bash /opt/lendloop/provision.sh on the instance in Session Manager.",
+        "then run sudo bash /opt/lendloop/provision.sh on the instance in Session Manager. " +
+        "Git Bash rewrites a name that starts with a slash: use PowerShell, or set MSYS_NO_PATHCONV=1 first.",
     );
   }
   log(`Region: ${settings.region}. The instance reads Parameter Store in the region of its stack (infra/ami.json): they must be the same.`);
