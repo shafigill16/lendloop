@@ -31,6 +31,14 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
+      # The production build, so a broken next.config.ts, instrumentation file or Sentry wrapper fails here and not
+      # first on Vercel. The three public values are placeholders that only have to parse: no secret is needed,
+      # nothing is contacted, and no source map is uploaded because no Sentry token is set.
+      - run: npm run build
+        env:
+          NEXT_PUBLIC_CONVEX_URL: https://a.a
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_test_YWIuYWIuYWIk
+          NEXT_PUBLIC_CLERK_FRONTEND_API_URL: https://a.a
       # The README, the deploy guide, the threat model and the decision records hold no secret, key shape or personal address.
       - run: node scripts/check-docs.mjs
       # The committed n8n workflows hold no secret, no personal address and no pinned test data.
