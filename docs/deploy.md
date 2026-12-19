@@ -193,6 +193,10 @@ Shell access is Session Manager only. A few things to know there:
 - A workflow that has been published goes live within about 15 seconds, with no restart.
 - If the first boot failed and you have fixed the cause, run `sudo bash /opt/lendloop/provision.sh`
   again. It is safe to run twice.
+- If the boot log says `not formatting it` about the data volume, the script found a signature, a
+  partition or a mount on a disk that it would have had to format, and it stops on purpose: that volume
+  may hold the n8n database. Look first, with `sudo lsblk` and with `sudo wipefs --no-act` followed by
+  the device that the message names, and do not force a format.
 
 ## Changing what runs on the server
 

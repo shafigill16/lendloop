@@ -11,9 +11,11 @@ the root disk, the database, n8n's credentials and Caddy's certificates would go
 
 Everything that must outlive the instance (Postgres, n8n's folder, Caddy's data) is on a separate
 encrypted 10 GiB gp3 volume, mounted at `/var/lib/lendloop`. The new instance attaches the volume itself
-at boot, retrying while the old instance is being terminated, and formats it only when it holds no
-filesystem. Compose bind mounts refuse to start when the folder is missing, rather than starting on an
-empty disk. Daily snapshots of that volume are kept for 7 days.
+at boot, retrying while the old instance is being terminated, and formats it only when nothing says it
+holds data: no signature of any kind, nothing mounted from it and no partition on it, and without
+forcing, so that `mkfs` refuses a filesystem it can see. It does not look at what the blocks read as: a
+new encrypted volume is not zero-filled. Compose bind mounts refuse to start when the folder is missing,
+rather than starting on an empty disk. Daily snapshots of that volume are kept for 7 days.
 
 ## Consequences
 
