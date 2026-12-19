@@ -68,6 +68,22 @@ export function setupCidrProblem(cidr: string): string | undefined {
   if ((address & hostMask) !== 0) return "host bits are set (use the first address of the block)";
   return undefined;
 }
+
+/**
+ * What the SETUP_CIDR environment variable means, so that setup mode never switches itself on or off by
+ * accident: a valid address block turns setup mode on (443 only for that block); the word `open` turns it
+ * off (443 for the world); anything else, an unset or empty value included, stops the synth. Returns the
+ * block, or undefined for `open`.
+ */
+export function setupCidrFromEnv(value: string | undefined): string | undefined {
+  const choices = "set SETUP_CIDR to your own address with a prefix, such as 203.0.113.7/32 (setup mode: port 443 only for that address), or to the word open (port 443 for everyone)";
+  if (value === undefined || value === "") throw new Error(`SETUP_CIDR is not set: ${choices}`);
+  if (value === "open") return undefined;
+  const problem = setupCidrProblem(value);
+  if (problem) throw new Error(`SETUP_CIDR is not usable (${problem}, got: ${value}): ${choices}`);
+  return value;
+}
+
 const AMI_ID = /^ami-[0-9a-f]{8,17}$/;
 
 export class N8nHostStack extends Stack {
@@ -125,7 +141,7 @@ export class N8nHostStack extends Stack {
     // The data volume: everything that must outlive the instance (the Compose, Postgres, n8n and Caddy
     // volumes of Docker) lives here, not on the root volume. The root volume is disposable.
     //
-    // Contract for provision.sh (Task 7): the volume appears on the t4g instance as an NVMe device.
+    // Contract for provision.sh: the volume appears on the t4g instance as an NVMe device.
     // The user data below has already attached it by the time the script starts, and exports
     // DATA_VOLUME_ID (for example vol-0abc...). Find it at
     //   /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_<DATA_VOLUME_ID without the dash>
@@ -170,6 +186,17 @@ export class N8nHostStack extends Stack {
         resources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${PARAMETER_PATH}/*`],
       }),
     );
+    // The managed policy above allows ssm:GetParameter and ssm:GetParameters on every parameter of the account,
+    // and IAM adds allows together, so the statement above narrows nothing by itself. An explicit deny wins over
+    // any allow: the role can read nothing but its own parameters. A request for the path itself
+    // (/lendloop/n8n/) matches the pattern below, so GetParametersByPath on it is not denied.
+    role.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"],
+        notResources: [`arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${PARAMETER_PATH}/*`],
+      }),
+    );
 
     // Attach and look up this one volume. Describe calls cannot be limited to a resource.
     role.addToPolicy(
@@ -193,8 +220,6 @@ export class N8nHostStack extends Stack {
     userData.addCommands(
       "set -euo pipefail",
       `export BUNDLE_S3_URI=${shellQuote(`s3://${bundleBucket}/${bundle.s3ObjectKey}`)}`,
-      `export BUNDLE_BUCKET=${shellQuote(bundleBucket)}`,
-      `export BUNDLE_KEY=${shellQuote(bundle.s3ObjectKey)}`,
       `export AWS_REGION=${shellQuote(this.region)}`,
       `export AWS_DEFAULT_REGION=${shellQuote(this.region)}`,
       `export PARAMETER_PATH=${shellQuote(`${PARAMETER_PATH}/`)}`,
@@ -239,7 +264,11 @@ export class N8nHostStack extends Stack {
       userDataCausesReplacement: true,
       securityGroup,
       role,
-      requireImdsv2: true,
+      // IMDSv2 only, and a hop limit of 1: the AL2023 image launches with 2 so that containers can reach the
+      // metadata service, which would let the n8n containers (one bridge hop away) fetch this role's
+      // credentials. With 1, only the host itself can. provision.sh and the user data run on the host.
+      httpTokens: ec2.HttpTokens.REQUIRED,
+      httpPutResponseHopLimit: 1,
       creditSpecification: ec2.CpuCredits.STANDARD,
       blockDevices: [
         {

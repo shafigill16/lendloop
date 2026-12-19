@@ -127,22 +127,27 @@ describe("N8nHostStack, default mode", () => {
     expect(rules.some((r) => r.port === 22)).toBe(false);
   });
 
-  it("limits the parameter access to /lendloop/n8n/*", () => {
-    const policies = Object.values(template.findResources("AWS::IAM::Policy"));
-    const ssmStatements: { Action: string | string[]; Resource: unknown }[] = [];
-    for (const p of policies) {
+  // Every statement of the inline policies of the instance role that names an ssm action.
+  function ssmStatements(template: Template) {
+    const found: { Effect: string; Action: string | string[]; Resource?: unknown; NotResource?: unknown }[] = [];
+    for (const p of Object.values(template.findResources("AWS::IAM::Policy"))) {
       for (const s of p.Properties.PolicyDocument.Statement) {
         const actions: string[] = [s.Action].flat();
-        if (actions.some((a) => a.startsWith("ssm:"))) ssmStatements.push(s);
+        if (actions.some((a) => a.startsWith("ssm:"))) found.push(s);
       }
     }
-    expect(ssmStatements).toHaveLength(1);
-    expect([ssmStatements[0].Action].flat().sort()).toEqual([
+    return found;
+  }
+
+  it("allows the parameter access to /lendloop/n8n/* only", () => {
+    const allows = ssmStatements(template).filter((s) => s.Effect === "Allow");
+    expect(allows).toHaveLength(1);
+    expect([allows[0].Action].flat().sort()).toEqual([
       "ssm:GetParameter",
       "ssm:GetParameters",
       "ssm:GetParametersByPath",
     ]);
-    const resource = JSON.stringify(ssmStatements[0].Resource);
+    const resource = JSON.stringify(allows[0].Resource);
     expect(resource).toContain(":parameter/lendloop/n8n/*");
     expect(resource).not.toContain("parameter/*");
     // The Session Manager managed policy is on the instance role.
@@ -151,6 +156,44 @@ describe("N8nHostStack, default mode", () => {
       JSON.stringify(r.Properties.ManagedPolicyArns ?? []).includes("AmazonSSMManagedInstanceCore"),
     );
     expect(withSsm).toHaveLength(1);
+  });
+
+  // That managed policy allows ssm:GetParameter(s) on every parameter in the account, and IAM adds allows
+  // together, so the allow above narrows nothing. The explicit deny does.
+  it("denies reading every parameter outside /lendloop/n8n/*, so the managed policy cannot widen the allow", () => {
+    const denies = ssmStatements(template).filter((s) => s.Effect === "Deny");
+    expect(denies).toHaveLength(1);
+    expect([denies[0].Action].flat().sort()).toEqual([
+      "ssm:GetParameter",
+      "ssm:GetParameterHistory",
+      "ssm:GetParameters",
+      "ssm:GetParametersByPath",
+    ]);
+    // The same pattern the allow names, as the one thing that is not denied.
+    const allowed = ssmStatements(template).find((s) => s.Effect === "Allow");
+    expect(denies[0].Resource).toBeUndefined();
+    expect(denies[0].NotResource).toEqual(allowed?.Resource);
+    const notResource = JSON.stringify(denies[0].NotResource);
+    expect(notResource).toContain(":parameter/lendloop/n8n/*");
+    expect(notResource).not.toContain("parameter/*");
+    // One pattern only; the path as the provision script asks for it ("/lendloop/n8n/") matches it.
+    expect([denies[0].NotResource].flat()).toHaveLength(1);
+  });
+
+  // The Linux image launches with a hop limit of 2 so that containers can reach the metadata service. The
+  // n8n containers are one bridge hop away: with 1 they cannot fetch the instance role's credentials.
+  it("lets only the host itself reach the metadata service: hop limit 1, tokens required", () => {
+    const [inst] = Object.values(template.findResources("AWS::EC2::Instance"));
+    const launchTemplates = Object.values(template.findResources("AWS::EC2::LaunchTemplate"));
+    const options = [
+      inst.Properties.MetadataOptions,
+      ...launchTemplates.map((l) => l.Properties.LaunchTemplateData?.MetadataOptions),
+    ].filter(Boolean);
+    expect(options.length).toBeGreaterThan(0);
+    for (const m of options) {
+      expect(m.HttpTokens).toBe("required");
+      expect(m.HttpPutResponseHopLimit).toBe(1);
+    }
   });
 
   it("lets the instance role read the bundle asset", () => {
