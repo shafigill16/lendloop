@@ -52,7 +52,64 @@ swapon() {
   esac
   return 0
 }
-mkfs.xfs() { log "mkfs.xfs $*"; }
+mkfs.xfs() {
+  log "mkfs.xfs $*"
+  [ -n "${STUB_MKFS_SEES_FS:-}" ] || return 0
+  local arg
+  for arg in "$@"; do
+    case $arg in -*[fC]*) return 0 ;; esac
+  done
+  echo "mkfs.xfs: ${*: -1} appears to contain an existing filesystem (xfs)." >&2
+  echo "mkfs.xfs: Use the -f option to force overwrite." >&2
+  return 1
+}
+# wipefs lists the signatures that a device holds, and prints nothing when it holds none (a new volume does not).
+# Only listing is answered: a call that could erase is refused, and the log shows it.
+wipefs() {
+  log "wipefs $*"
+  case " $* " in
+    *" -a "* | *" --all "* | *" -o "* | *" --offset"* | *" -f "* | *" --force "*)
+      echo "stand-in wipefs: not asked to erase: $*" >&2
+      return 99
+      ;;
+  esac
+  case "${STUB_WIPEFS:-none}" in
+    none) ;;
+    signature) printf 'DEVICE OFFSET TYPE UUID LABEL\nnvme1n1 0x200 gpt\n' ;;
+    error)
+      echo "wipefs: error: ${*: -1}: probing initialization failed: Device or resource busy" >&2
+      return 1
+      ;;
+  esac
+}
+# lsblk for the data volume: one line for the disk itself and one more for each partition or device on it,
+# and the mount point of each (an empty line when it is not mounted).
+lsblk() {
+  log "lsblk $*"
+  local what
+  case " $* " in
+    *" -o TYPE "*) what=types ;;
+    *" -o MOUNTPOINT "*) what=mountpoint ;;
+    *)
+      echo "stand-in lsblk: not expected: $*" >&2
+      return 99
+      ;;
+  esac
+  # STUB_LSBLK_FAIL=types or =mountpoint makes that one question fail.
+  if [ "${STUB_LSBLK_FAIL:-}" = "$what" ]; then
+    echo "lsblk: ${*: -1}: not a block device" >&2
+    return 32
+  fi
+  case $what in
+    types)
+      echo disk
+      [ -z "${STUB_PARTITIONS:-}" ] || echo part
+      ;;
+    mountpoint)
+      if [ -n "${STUB_DEV_MOUNTED:-}" ]; then echo "/mnt/other"; else echo; fi
+      ;;
+  esac
+}
 mount() {
   log "mount $*"
   : > "$SANDBOX/state/mounted"
@@ -74,6 +131,7 @@ blkid() {
       case "${STUB_BLKID:-none}" in
         none) return 2 ;;
         filesystem) echo "TYPE=xfs" ;;
+        exit:*) return "${STUB_BLKID#exit:}" ;;
         *) return 1 ;;
       esac
       ;;

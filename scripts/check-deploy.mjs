@@ -528,15 +528,38 @@ function checkProvision(text, problems) {
     add("does not start strict mode (set -Eeuo pipefail)");
   }
 
-  // A disk is formatted only when it has no filesystem (blkid -p says so) and its first megabyte is blank:
-  // a damaged filesystem has no readable signature either, and the data volume holds the database.
-  const format = code.search(/\bmkfs(\.\w+)?\b/);
+  // A disk is formatted only when nothing says that it holds data, and the data volume holds the database: blkid -p
+  // finds no signature, wipefs lists none either (it knows more kinds, a partition table among them), and lsblk shows
+  // nothing mounted from the disk or stacked on it, in that order and all before mkfs. A first megabyte of zeros is
+  // not a proof: a new encrypted volume is not zero-filled, so that test refuses to format a blank volume. mkfs is
+  // run without -f, so that it refuses once more when it can see a filesystem, and wipefs only ever lists.
+  const live = code
+    .split("\n")
+    .map((line) => line.replace(/\s#.*$/, ""))
+    .join("\n");
+  const format = live.search(/\bmkfs(\.\w+)?\b/);
   if (format !== -1) {
-    const probe = code.search(/\bblkid\s+-p\b/);
-    const blank = code.search(/\bcmp\b[^\n]*\/dev\/zero/);
-    if (probe === -1 || probe > format || blank === -1 || blank > format) {
-      add("formats a disk without first probing it (blkid -p) and checking that its first megabyte is blank (cmp ... /dev/zero)");
+    const probe = live.search(/\bblkid\s+-p\b/);
+    const listing = live.search(/\bwipefs\b/);
+    const stacked = live.search(/\blsblk\b/);
+    const before = (at) => at !== -1 && at < format;
+    if (!before(probe) || !before(listing) || !before(stacked) || probe > listing) {
+      add("formats a disk without first probing it (blkid -p), listing its signatures (wipefs --no-act) and checking what is mounted from it or stacked on it (lsblk), in that order");
     }
+  }
+  // The words that follow a command on its line, up to the next shell separator.
+  const argumentsOf = (command) => [...live.matchAll(new RegExp(`\\b${command}\\b([^\\n;&|)]*)`, "g"))].map((match) => match[1].split(/\s+/).filter(Boolean));
+  for (const words of argumentsOf("mkfs(?:\\.\\w+)?")) {
+    if (words.some((word) => /^-[A-Za-z]*[fFC][A-Za-z]*$/.test(word) || word === "--force")) {
+      add("runs mkfs with -f (or its synonyms -C and -F, or --force): without it mkfs refuses a filesystem that it can see, the last guard of the data volume");
+    }
+  }
+  for (const words of argumentsOf("wipefs")) {
+    const clusters = words.filter((word) => /^-[A-Za-z]+$/.test(word));
+    const erases =
+      clusters.some((word) => /[afo]/.test(word)) || words.some((word) => word === "--all" || word === "--force" || word.startsWith("--offset"));
+    const onlyLists = clusters.some((word) => word.includes("n")) || words.includes("--no-act");
+    if (erases || !onlyLists) add("runs wipefs in a form that could erase signatures: it may only list them, as wipefs --no-act <device>");
   }
 
   // The instance role may read parameter/lendloop/n8n/* and no more. GetParametersByPath is checked against

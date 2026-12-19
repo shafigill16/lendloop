@@ -894,32 +894,110 @@ describe("one problem for each rule", () => {
     });
 
     describe("formatting a disk", () => {
+      // The data volume holds the database, so a disk is formatted only when nothing says it holds data: blkid -p
+      // finds no signature, wipefs lists none either (it knows more kinds, a partition table among them), and lsblk
+      // shows nothing mounted from it or stacked on it. A first megabyte of zeros is not a proof: a new encrypted
+      // volume is not zero-filled, so such a test refuses to format a blank one.
       const probe = 'blkid -p -o export "$DEV" || rc=$?\n';
-      const blank = 'cmp -s -n 1048576 "$DEV" /dev/zero || exit 1\n';
+      const wipe = 'sigs=$(wipefs --no-act "$DEV")\n';
+      const look = 'kinds=$(lsblk -n -o TYPE "$DEV"); mounts=$(lsblk -n -o MOUNTPOINT "$DEV")\n';
       const format = 'mkfs.xfs -q "$DEV"\n';
+      const unchecked = [expect.stringMatching(/probing it \(blkid -p\)/)];
+      const forced = [expect.stringMatching(/with -f/)];
+      const erasing = [expect.stringMatching(/could erase/)];
 
-      test("with no probe and no check that it is blank", () => {
-        expect(check({ provision: CLEAN_PROVISION + format })).toEqual([expect.stringMatching(/blank/)]);
+      test("with none of the checks", () => {
+        expect(check({ provision: CLEAN_PROVISION + format })).toEqual(unchecked);
       });
 
-      test("with the probe but no check that it is blank", () => {
-        expect(check({ provision: CLEAN_PROVISION + probe + format })).toEqual([expect.stringMatching(/blank/)]);
-      });
-
-      test("with the check that it is blank but no probe", () => {
-        expect(check({ provision: CLEAN_PROVISION + blank + format })).toEqual([expect.stringMatching(/blank/)]);
+      test.each([
+        ["the probe only", probe],
+        ["the probe and the listing, but not lsblk", probe + wipe],
+        ["the probe and lsblk, but not the listing", probe + look],
+        ["the listing and lsblk, but not the probe", wipe + look],
+        ["the old check of the first megabyte instead of the listing and lsblk", `${probe}cmp -s -n 1048576 "$DEV" /dev/zero || exit 1\n`],
+      ])("with %s", (_, checks) => {
+        expect(check({ provision: CLEAN_PROVISION + checks + format })).toEqual(unchecked);
       });
 
       test("with the checks after the format, which is too late", () => {
-        expect(check({ provision: CLEAN_PROVISION + format + probe + blank })).toEqual([expect.stringMatching(/blank/)]);
+        expect(check({ provision: CLEAN_PROVISION + format + probe + wipe + look })).toEqual(unchecked);
       });
 
-      test("after the probe and the check it is fine", () => {
-        expect(check({ provision: CLEAN_PROVISION + probe + blank + format })).toEqual([]);
+      test("with the listing before the probe", () => {
+        expect(check({ provision: CLEAN_PROVISION + wipe + probe + look + format })).toEqual(unchecked);
+      });
+
+      test("after the probe, the listing and lsblk it is fine, and lsblk may come before the listing", () => {
+        expect(check({ provision: CLEAN_PROVISION + probe + wipe + look + format })).toEqual([]);
+        expect(check({ provision: CLEAN_PROVISION + probe + look + wipe + format })).toEqual([]);
       });
 
       test("a comment that mentions mkfs is not a format", () => {
         expect(check({ provision: `${CLEAN_PROVISION}# never run mkfs here\n` })).toEqual([]);
+      });
+
+      test("a comment that names a check does not count as the check", () => {
+        const provision = `${CLEAN_PROVISION}${probe}# wipefs --no-act, lsblk\n${format}`;
+        expect(check({ provision })).toEqual(unchecked);
+      });
+
+      test("nor does a comment at the end of a line", () => {
+        const provision = `${CLEAN_PROVISION}blkid -p "$DEV" || rc=$? # wipefs --no-act and lsblk follow\n${format}`;
+        expect(check({ provision })).toEqual(unchecked);
+      });
+
+      describe("mkfs is run without -f, so that it refuses a filesystem that it can see", () => {
+        const checked = CLEAN_PROVISION + probe + wipe + look;
+
+        test.each([
+          'mkfs.xfs -f "$DEV"',
+          'mkfs.xfs -q -f "$DEV"',
+          'mkfs.xfs -qf "$DEV"',
+          'mkfs.xfs -fq "$DEV"',
+          'mkfs.xfs -C "$DEV"',
+          'mkfs.xfs -qC "$DEV"',
+          'mkfs.ext4 -F "$DEV"',
+          'mkfs -t xfs -f "$DEV"',
+        ])("%s", (line) => {
+          expect(check({ provision: `${checked}${line}\n` })).toEqual(forced);
+        });
+
+        test.each(['mkfs.xfs -q "$DEV"', 'mkfs.xfs "$DEV"', 'mkfs.xfs -q -L data "$DEV"', 'mkfs.xfs -m crc=1 "$DEV"'])("%s is fine", (line) => {
+          expect(check({ provision: `${checked}${line}\n` })).toEqual([]);
+        });
+
+        test("a comment that says -f does not count", () => {
+          expect(check({ provision: `${checked}# not mkfs.xfs -f\n${format}` })).toEqual([]);
+          expect(check({ provision: `${checked}mkfs.xfs -q "$DEV" # never -f\n` })).toEqual([]);
+        });
+      });
+
+      describe("wipefs only lists", () => {
+        const before = CLEAN_PROVISION + probe;
+        const after = look + format;
+
+        test.each([
+          'sigs=$(wipefs "$DEV")',
+          'wipefs -a "$DEV"',
+          'wipefs --all "$DEV"',
+          'wipefs -af "$DEV"',
+          'wipefs --no-act --all "$DEV"',
+          'wipefs --force --no-act "$DEV"',
+          'wipefs -o 0x0 "$DEV"',
+          'wipefs --offset 0 "$DEV"',
+        ])("%s", (line) => {
+          expect(check({ provision: `${before}${line}\n${after}` })).toEqual(erasing);
+        });
+
+        test.each(['sigs=$(wipefs --no-act "$DEV")', 'sigs=$(wipefs -n "$DEV")'])("%s is fine", (line) => {
+          expect(check({ provision: `${before}${line}\n${after}` })).toEqual([]);
+        });
+
+        test("a comment that says wipefs -a does not count", () => {
+          expect(check({ provision: `${before}${wipe}# never wipefs -a here\n${after}` })).toEqual([]);
+          expect(check({ provision: `${before}sigs=$(wipefs --no-act "$DEV") # never -a\n${after}` })).toEqual([]);
+        });
       });
     });
 

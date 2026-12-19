@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -18,7 +19,7 @@ import { buildServerBundle } from "./build-server-bundle.mjs";
 // deploy/provision.sh is what an instance runs at first boot, as root, with the secrets of the whole app in
 // reach, and it can format a disk. It cannot be run for real here, so these tests run it in a scratch folder
 // with a stand-in for everything that needs a real instance (scripts/provision-harness.sh). What they pin:
-// the data volume is formatted only when it holds no filesystem, a secret never reaches an argument or the
+// the data volume is formatted only when nothing says it holds data, a secret never reaches an argument or the
 // output, the parameters are read by the path WITH its trailing slash, and the workflows and credentials
 // the script imports are the ones the local setup script imports.
 
@@ -164,7 +165,7 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
   // Runs the script once. `parameters` is what Parameter Store holds (a name is dropped when its value is
   // undefined), `stub` the STUB_* settings of the harness, `userData: false` runs it as a later run by hand
   // would, with none of the variables the user data exports, and `sandbox` runs it again in the same place.
-  async function provision({ parameters = PARAMETERS, stub = {}, userData = true, userDataEnv = {}, sandbox, device = true, blank = true, containerFiles = {} } = {}) {
+  async function provision({ parameters = PARAMETERS, stub = {}, userData = true, userDataEnv = {}, sandbox, device = true, deviceReadsAs = "random", containerFiles = {} } = {}) {
     const home = sandbox ?? path.join(work, `run-${++counter}`);
     for (const [name, text] of Object.entries(containerFiles)) {
       mkdirSync(path.dirname(path.join(home, "container", name)), { recursive: true });
@@ -172,9 +173,10 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
     }
     const rootDir = path.join(home, "root");
     mkdirSync(path.join(rootDir, "dev", "disk", "by-id"), { recursive: true });
-    // A volume that was just made reads as zeros; the script looks at its first megabyte before it formats it.
-    const contents = Buffer.alloc(1024 * 1024);
-    if (!blank) contents[1000] = 1;
+    // A new encrypted volume is not zero-filled: on the real instance its first 4096 bytes read as zeros and the
+    // rest of the first megabyte as random-looking bytes, with no signature of any kind. The script never reads
+    // the contents (it asks blkid, wipefs and lsblk), and a test that did would refuse to format such a volume.
+    const contents = deviceReadsAs === "zeros" ? Buffer.alloc(1024 * 1024) : Buffer.concat([Buffer.alloc(4096), randomBytes(1024 * 1024 - 4096)]);
     if (device) writeFileSync(path.join(rootDir, "dev", "disk", "by-id", DEVICE), contents);
     const lines = Object.entries(parameters)
       .filter(([, value]) => value !== undefined)
@@ -398,6 +400,7 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       const run = await provision({ stub: { STUB_BLKID: "filesystem" } });
       expect(run.status).toBe(0);
       expect(run.called(/^mkfs/)).toEqual([]);
+      expect(run.called(/^(wipefs|lsblk) /)).toEqual([]);
       expect(run.called(/^mount /)).toHaveLength(1);
       expect(run.read("etc/fstab")).toContain("UUID=11111111-2222-3333-4444-555555555555");
     });
@@ -418,13 +421,102 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       expect(run.output).toMatch(/not formatting/);
     });
 
-    test("with no filesystem but something in its first megabyte (a damaged one) is not formatted", async () => {
-      const run = await provision({ blank: false });
+    // What a refusal looks like: it says so, and nothing is formatted, mounted or started.
+    const refused = (run, why) => {
       expect(run.status).not.toBe(0);
       expect(run.called(/^mkfs/)).toEqual([]);
       expect(run.called(/^mount /)).toEqual([]);
       expect(run.called(/^docker compose up/)).toEqual([]);
-      expect(run.output).toMatch(/not blank/);
+      expect(run.reachedTheEnd).toBe(false);
+      expect(run.output).toMatch(why);
+    };
+
+    test("that is new and encrypted reads as random bytes with no signature, and is formatted (this failed on the real instance)", async () => {
+      const run = await provision();
+      const device = readFileSync(path.join(run.rootDir, "dev", "disk", "by-id", DEVICE));
+      expect(device.subarray(0, 4096).every((byte) => byte === 0)).toBe(true);
+      expect(device.subarray(4096).filter((byte) => byte !== 0).length).toBeGreaterThan(1000);
+      expect(run.status).toBe(0);
+      expect(run.called(/^mkfs\.xfs /)).toHaveLength(1);
+      expect(run.called(/^mount /)).toHaveLength(1);
+    });
+
+    test("that reads as all zeros is formatted too: what its blocks read as is not what is asked", async () => {
+      const run = await provision({ deviceReadsAs: "zeros" });
+      expect(run.status).toBe(0);
+      expect(run.called(/^mkfs\.xfs /)).toHaveLength(1);
+    });
+
+    test("is never judged by comparing its contents with zeros", () => {
+      expect(script()).not.toMatch(/\bcmp\b/);
+    });
+
+    test("is checked before it is formatted: blkid, then wipefs, then lsblk, then mkfs.xfs, each on the device itself", async () => {
+      const run = await provision();
+      const at = [/^blkid -p /, /^wipefs /, /^lsblk /, /^mkfs\.xfs /].map((pattern) => run.index(pattern));
+      for (const [i, index] of at.entries()) expect(index, `step ${i} was not run`).toBeGreaterThanOrEqual(0);
+      expect(at).toEqual([...at].sort((a, b) => a - b));
+      const device = new RegExp(`/dev/disk/by-id/${DEVICE}$`);
+      expect(run.called(/^wipefs /)).toHaveLength(1);
+      expect(run.called(/^wipefs /)[0]).toMatch(/^wipefs --no-act \S+$/);
+      expect(run.called(/^wipefs /)[0]).toMatch(device);
+      const looks = run.called(/^lsblk /);
+      expect(looks).toHaveLength(2);
+      for (const look of looks) expect(look).toMatch(device);
+      expect(looks.map((look) => look.match(/-o (\w+)/)[1]).sort()).toEqual(["MOUNTPOINT", "TYPE"]);
+    });
+
+    test("is formatted without -f, so that mkfs.xfs refuses a filesystem that it can see", async () => {
+      const run = await provision();
+      const [format] = run.called(/^mkfs\.xfs /);
+      expect(format.split(" ").filter((word) => word.startsWith("-"))).toEqual(["-q"]);
+    });
+
+    test.each([1, 4, 8])("when blkid exits with %i, which is not \"no signature\", it is not formatted and nothing after it runs", async (code) => {
+      const run = await provision({ stub: { STUB_BLKID: `exit:${code}` } });
+      refused(run, /not formatting/);
+      expect(run.called(/^(wipefs|lsblk) /)).toEqual([]);
+    });
+
+    test("when wipefs lists a signature that blkid did not name (a partition table, say), it is not formatted", async () => {
+      const run = await provision({ stub: { STUB_WIPEFS: "signature" } });
+      refused(run, /signature[^\n]*not formatting/);
+      expect(run.output).toContain("gpt");
+      expect(run.called(/^lsblk /)).toEqual([]);
+    });
+
+    test("when wipefs itself fails, that is not read as \"no signature\": it is not formatted", async () => {
+      const run = await provision({ stub: { STUB_WIPEFS: "error" } });
+      refused(run, /failed during: data volume/);
+      expect(run.output).toMatch(/Device or resource busy/);
+    });
+
+    test("with partitions on it is not formatted", async () => {
+      const run = await provision({ stub: { STUB_PARTITIONS: "1" } });
+      refused(run, /partitions[^\n]*not formatting/);
+    });
+
+    test("that something is mounted from is not formatted", async () => {
+      const run = await provision({ stub: { STUB_DEV_MOUNTED: "1" } });
+      refused(run, /mounted[^\n]*not formatting/);
+    });
+
+    test.each(["types", "mountpoint"])("when lsblk fails to answer for its %s, that is not read as \"nothing there\": it is not formatted", async (what) => {
+      const run = await provision({ stub: { STUB_LSBLK_FAIL: what } });
+      refused(run, /failed during: data volume/);
+      expect(run.output).toMatch(/not a block device/);
+    });
+
+    test("that mkfs.xfs itself sees a filesystem on is not formatted over (it was asked without -f), and nothing after it runs", async () => {
+      const run = await provision({ stub: { STUB_MKFS_SEES_FS: "1" } });
+      expect(run.status).not.toBe(0);
+      expect(run.called(/^mkfs\.xfs /)).toHaveLength(1);
+      expect(run.called(/^mkfs\.xfs /)[0]).not.toMatch(/ -\w*[fC]/);
+      expect(run.output).toMatch(/existing filesystem/);
+      expect(run.output).toMatch(/failed during: data volume/);
+      expect(run.called(/^mount /)).toEqual([]);
+      expect(run.called(/^docker compose up/)).toEqual([]);
+      expect(run.reachedTheEnd).toBe(false);
     });
 
     test("that is not there stops the script before anything is formatted or started", async () => {
@@ -458,7 +550,7 @@ describe.skipIf(!BASH)("deploy/provision.sh, run with stand-ins for the instance
       expect(second.called(/^aws s3 cp /)[0]).toContain("s3://example-assets-bucket/0123abcd.zip");
       expect(second.called(/^aws ssm get-parameters-by-path /)[0]).toMatch(/--path \/lendloop\/n8n\//);
       // Nothing that was done once is done again.
-      for (const once of [/^mkfs/, /^mkswap/, /^curl /, /^mount /, /^dd /]) expect(second.called(once), String(once)).toEqual([]);
+      for (const once of [/^mkfs/, /^wipefs /, /^lsblk /, /^mkswap/, /^curl /, /^mount /, /^dd /]) expect(second.called(once), String(once)).toEqual([]);
       const fstab = first.read("etc/fstab").split("\n");
       expect(fstab.filter((line) => line.startsWith("UUID="))).toHaveLength(1);
       expect(fstab.filter((line) => line.includes("swapfile"))).toHaveLength(1);

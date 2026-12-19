@@ -56,17 +56,24 @@ if [ "$(docker compose version --short 2> /dev/null || true)" != "${COMPOSE_VERS
   rm -rf "$T"
 fi
 
-# The data volume holds everything that must outlive the instance. It is formatted only when it holds no
-# filesystem (blkid exit code 2), never when it cannot be probed, and Docker waits for its mount.
+# The data volume holds everything that must outlive the instance. It is formatted only when nothing says that it
+# holds data, never when that cannot be told, and Docker waits for its mount. What its blocks read as says
+# nothing: a new encrypted volume is not zero-filled (4 KiB of zeros, then random-looking bytes).
 step "data volume"
 DEV=$R/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${DATA_VOLUME_ID//-/}
 [ -e "$DEV" ] || { echo "data volume device $DEV is missing" >&2; exit 1; }
 rc=0
 blkid -p -o export "$DEV" > /dev/null 2>&1 || rc=$?
 if [ "$rc" = 2 ]; then
-  # No signature. A damaged filesystem has none that can be read either, so its first megabyte must be blank too.
-  cmp -s -n 1048576 "$DEV" /dev/zero || { echo "$DEV has no filesystem but is not blank: not formatting it" >&2; exit 1; }
-  mkfs.xfs -q "$DEV"
+  # blkid knows no signature on it. wipefs knows more kinds (a partition table, RAID and LVM headers). Each answer
+  # is captured first, so that a command that fails stops the script and does not read as "nothing there".
+  sigs=$(wipefs --no-act "$DEV")
+  [ -z "$sigs" ] || { echo "$DEV holds a signature that blkid did not name: not formatting it" >&2; echo "$sigs" >&2; exit 1; }
+  kinds=$(lsblk -n -o TYPE "$DEV")
+  [ "$kinds" = disk ] || { echo "$DEV has partitions or other devices on it: not formatting it" >&2; exit 1; }
+  mounts=$(lsblk -n -o MOUNTPOINT "$DEV")
+  [ -z "${mounts//[[:space:]]/}" ] || { echo "$DEV is mounted: not formatting it" >&2; exit 1; }
+  mkfs.xfs -q "$DEV" # no -f: mkfs.xfs refuses once more if it can see a filesystem
 elif [ "$rc" != 0 ]; then
   echo "cannot tell whether $DEV holds a filesystem: not formatting it" >&2; exit 1
 fi
