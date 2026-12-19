@@ -70,8 +70,8 @@ redeploy of production, and a changed Vercel variable reaches only the next depl
 deployment is live the old code still works. That is the slow lever. The fast one is the demo account's
 role. For a leaked link, in this order: run `operator:revokeAdmin` for the demo account
 (`npx convex run operator:revokeAdmin '{"email":"<the demo admin address>"}' --prod`), which takes its
-admin powers away at once for every session, because the role is read on every call, so the link still
-signs in but `/admin` is refused; end the demo user's sessions in Clerk; change the code and redeploy
+admin powers away at once for every session, because the role is read on every call, so the link fails
+at the audit step and the visitor is signed out again; end the demo user's sessions in Clerk; change the code and redeploy
 production; run `operator:grantAdmin` again when the new link is issued. A redeploy alone does not end a
 session that was already created. After the redeploy expect the identical 404 for the old code.
 
@@ -187,7 +187,7 @@ data from the database, no email addresses, and no `code` or `token` query param
 - **The code and the workflows** are in Git. Credentials and secrets are not, and are recreated from
   Parameter Store; the Resend key is pasted in again.
 - A restore from a snapshot has not been tested.
-- The replacement of the instance, which keeps the data on this volume, has not been run either. The first
+- The replacement of the instance, which is meant to keep the data on this volume, has not been run either. The first
   replacement is its first test (the live pass in [deploy.md](deploy.md) rehearses it).
 
 ## Other risks, briefly

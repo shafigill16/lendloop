@@ -22,6 +22,9 @@ differ from a Linux shell:
   `infra/`, bootstrap included.
 - Use `curl.exe`, not `curl`: in Windows PowerShell `curl` is an alias for another command with other
   options.
+- In Windows PowerShell 5.1 the inner double quotes of a single-quoted JSON argument are stripped before a
+  program sees them. Write the `npx convex run ... '{"email":"..."}'` commands as
+  `'{\"email\":\"<address>\"}'`, or run them from Git Bash (PowerShell 7 needs no change).
 - Git Bash rewrites an argument that starts with a slash into a Windows path, which breaks Parameter
   Store names such as `/lendloop/n8n/<NAME>`. Use PowerShell for them, or set `MSYS_NO_PATHCONV=1` first.
 
@@ -143,8 +146,8 @@ account is an admin. The demo account must be admin and have no second factor.
   expired code gets the 404; the audit log shows the use. Check the real redirect and the landing page
   with `curl.exe -i` for `Referrer-Policy` and `Cache-Control`.
 - Revoke it: run `operator:revokeAdmin` for the demo account (see "If the reviewer link leaks"). The link
-  still signs in, but `/admin` is refused and the page ends on not-found. Run `operator:grantAdmin`
-  again afterwards.
+  then fails at the audit step, the visitor is signed out again and the page ends on not-found. Run
+  `operator:grantAdmin` again afterwards.
 - A test error reaches Sentry with no address in it.
 - Sign-in works under the report-only policy (watch the browser console for violations). Look in
   particular for blocked requests to Clerk's telemetry host: if one shows, add that host to
@@ -242,7 +245,7 @@ switch the link off, unset the variable and redeploy.
 
 1. `npx convex run operator:revokeAdmin '{"email":"<the demo admin address>"}' --prod`. It takes the demo
    account's admin powers away at once, for every session, because the role is read on every call. The
-   link still signs in, but `/admin` is refused.
+   link then fails at the audit step, the visitor is signed out again and sees the not-found page.
 2. End the demo user's sessions in Clerk.
 3. Change the code and redeploy production. A redeploy alone does not end a session that was already
    created, which is why steps 1 and 2 come first.

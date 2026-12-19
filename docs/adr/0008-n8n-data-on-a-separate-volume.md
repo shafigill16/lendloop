@@ -1,4 +1,4 @@
-# 8. n8n's data on a separate volume that survives instance replacement
+# 8. n8n's data on a separate volume that is meant to survive instance replacement
 
 Status: accepted. Date: 2026-12-18.
 
