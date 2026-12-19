@@ -8,7 +8,7 @@
 import { sentryIngestOrigin } from "./sentry-dsn";
 
 export type CspOptions = {
-  /** Clerk Frontend API: a URL or a bare host, e.g. https://clerk.lendloop.shafigill.com */
+  /** Clerk Frontend API: a URL or a bare host, e.g. https://clerk.<site host> */
   clerkFrontendApi: string;
   /** Clerk accounts portal, only needed when the app sends people to it. */
   clerkAccountsHost?: string;

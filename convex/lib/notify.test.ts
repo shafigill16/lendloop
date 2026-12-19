@@ -62,7 +62,7 @@ test.each([
 
 test.each([
   { what: "a domain that only starts with example.com", email: "a@example.com.pk" },
-  { what: "a real provider", email: "a@gmail.com" },
+  { what: "an ordinary address on another domain", email: "a@example.org" },
   { what: "example.com in the name part", email: "example.com@lendloop.test" },
 ])("isSeedAddress is false for $what", ({ email }) => {
   expect(isSeedAddress(email)).toBe(false);
