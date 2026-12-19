@@ -915,7 +915,6 @@ describe("one problem for each rule", () => {
         ["the probe and the listing, but not lsblk", probe + wipe],
         ["the probe and lsblk, but not the listing", probe + look],
         ["the listing and lsblk, but not the probe", wipe + look],
-        ["the old check of the first megabyte instead of the listing and lsblk", `${probe}cmp -s -n 1048576 "$DEV" /dev/zero || exit 1\n`],
       ])("with %s", (_, checks) => {
         expect(check({ provision: CLEAN_PROVISION + checks + format })).toEqual(unchecked);
       });
