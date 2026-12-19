@@ -201,6 +201,11 @@ every replacement, run the health check. A new machine image
 (`npm run pin-ami -- --profile <p> --region us-east-1` in `infra/`, then a deploy) replaces the instance
 the same way.
 
+The container images are pinned by tag (`deploy/docker-compose.yml`), not by digest, and `check-deploy`
+holds the tags to the ones this repository was tested with. A tag that moved at the registry would be
+pulled at the next boot and run with the database password and n8n's encryption key; pinning digests is a
+later hardening.
+
 Any boot onto an empty data volume (a deploy after `cdk destroy`, a restore, a replaced volume) has no n8n
 owner yet, so it needs setup mode again: deploy with `SETUP_CIDR` set to your address block, create the
 owner, then deploy again with `SETUP_CIDR=open`.
