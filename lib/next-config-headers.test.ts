@@ -7,6 +7,10 @@
 // headers on the response first (dist/server/lib/router-server.js), and then adds a header from a
 // route's own Response only when the response has none of that name yet
 // (dist/server/send-response.js). So the global Referrer-Policy would beat the route's own.
+//
+// This file imports Next's own internals (the two helpers below), so a Next upgrade can break the
+// imports. Next is pinned to an exact version in package.json, which limits that; when the version
+// is raised on purpose, re-read the files named above and fix the imports here.
 import { modifyRouteRegex } from "next/dist/lib/redirect-status";
 import { getPathMatch } from "next/dist/shared/lib/router/utils/path-match";
 import { describe, expect, test, vi } from "vitest";
