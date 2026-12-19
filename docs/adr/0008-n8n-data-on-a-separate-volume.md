@@ -17,7 +17,8 @@ empty disk. Daily snapshots of that volume are kept for 7 days.
 
 ## Consequences
 
-- A replacement keeps the data. It is also the reason a bundle change is cheap.
+- A replacement is designed to keep the data, which is also the reason a bundle change is cheap. That
+  path has not run yet: the first replacement is its first test, and the deploy guide rehearses one.
 - A failed attach is invisible to CloudFormation, which reports success either way. After every
   replacement, run the health check: n8n answers on its health path and the Automation tab shows the
   link healthy.

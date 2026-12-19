@@ -65,15 +65,21 @@ Anyone who has the code can use it until it ends, and it can be forwarded.
 
 **Expiry.** After the end date every request is refused. Nothing needs doing.
 
-**How to revoke it early.** Change `REVIEWER_LINK_CODE` or unset it in Vercel, then redeploy
-production. A changed or removed Vercel variable reaches only the next deployment, so until that
-deployment is live the old code still works. Expect the identical 404 afterwards. There is no instant
-switch.
+**How to revoke it early.** Changing `REVIEWER_LINK_CODE` or unsetting it in Vercel needs a
+redeploy of production, and a changed Vercel variable reaches only the next deployment, so until that
+deployment is live the old code still works. That is the slow lever. The fast one is the demo account's
+role. For a leaked link, in this order: run `operator:revokeAdmin` for the demo account
+(`npx convex run operator:revokeAdmin '{"email":"<the demo admin address>"}' --prod`), which takes its
+admin powers away at once for every session, because the role is read on every call, so the link still
+signs in but `/admin` is refused; end the demo user's sessions in Clerk; change the code and redeploy
+production; run `operator:grantAdmin` again when the new link is issued. A redeploy alone does not end a
+session that was already created. After the redeploy expect the identical 404 for the old code.
 
 **What a refusal looks like.** A wrong, missing, expired, switched-off, rate-limited or failed-at-Clerk
 request all get the same 404 with no body and the same headers, and the code is compared on every
-request, whether the link is on or not, so no answer is quicker than another. The code, the token and
-the address asked for are never logged.
+request, whether the link is on or not, so no answer is quicker than another. The app never logs the
+code, the token or the address asked for. The host's own request log may hold the address, query
+included, which is why the code expires and can be rotated.
 
 **The token.** It lives 60 seconds and works once. It is in the address of the landing page, which
 sends no `Referer` and is never cached.
@@ -96,7 +102,10 @@ already a processor of members' sign-in data; the code is not hidden from it.
 
 **The demo account.** It must have signed in once (so it is stored), be an admin, and have no second
 factor, or the token cannot sign it in. Making it an admin is a command-line act
-(`operator:grantAdmin`), not something the link can do.
+(`operator:grantAdmin`), not something the link can do. Its password must be long, random and then
+discarded: the link itself needs none. The account's address is visible to every holder of the link, in the
+user menu, so a guessable password would be permanent admin access that skips the code, the end date, the
+rate limit and revocation. Bot protection and lockout stay on in Clerk.
 
 **What a holder can do while it lasts.** Everything the demo admin can (see Actors). That includes
 seeing every member's whole name, listings and loans, taking any listing down, and sending a failed
@@ -155,6 +164,11 @@ exists and two-factor sign-in is on, the stack is redeployed without the setup a
 to the world. There is no SSH and no inbound port besides 80 and 443; shell access is through Session
 Manager only.
 
+The deploy never chooses between the two modes by default: `SETUP_CIDR` must be an address block or the
+word `open`, and an unset or empty value stops the synth, so a forgotten variable cannot open the setup
+window to the world. Any boot onto an empty data volume (a deploy after a destroy, a restore, a replaced
+volume) has no owner yet and needs setup mode again.
+
 ## What Sentry may see
 
 Sentry receives error reports and a small share of traces (one in twenty). Personal data is switched
@@ -173,6 +187,8 @@ data from the database, no email addresses, and no `code` or `token` query param
 - **The code and the workflows** are in Git. Credentials and secrets are not, and are recreated from
   Parameter Store; the Resend key is pasted in again.
 - A restore from a snapshot has not been tested.
+- The replacement of the instance, which keeps the data on this volume, has not been run either. The first
+  replacement is its first test (the live pass in [deploy.md](deploy.md) rehearses it).
 
 ## Other risks, briefly
 
@@ -182,4 +198,9 @@ data from the database, no email addresses, and no `code` or `token` query param
 | A script injected into a page | A content security policy is sent, report-only until enforced; it allows inline scripts (no nonces), so it limits where data can go more than what runs. |
 | Clerk session leaks from a sibling subdomain | Clerk accepts session tokens issued to the site's own origin only. |
 | A lost second factor on n8n | Recovery is through the operator's access to the instance. |
-| The AWS account is the single point | Budget alerts at USD 10 and USD 20, a status-check alarm, and the instance role can read only its own parameters and one bundle object, and attach one volume (plus Session Manager). |
+| The AWS account is the single point | Budget alerts at USD 10 and USD 20, a status-check alarm, and the instance role can read only its own parameters (an explicit deny stops the managed Session Manager policy from widening that), one bundle object, and attach one volume. The containers cannot reach the role: the metadata hop limit is 1. |
+| Secrets sit under the account's default key | The SecureStrings use `aws/ssm`, which any principal of the account that can call `ssm:GetParameter` can decrypt through. So the role's deny narrows this role only: another principal of the account with that permission can read `/lendloop/n8n/*`. A customer-managed key is the later hardening. |
+| Changing the three plain settings | They are String parameters, changed with `aws ssm put-parameter --overwrite` and then `sudo bash /opt/lendloop/provision.sh` on the instance; `--region` must be the region of `infra/ami.json` (see [deploy.md](deploy.md)). |
+| Memory on the small instance | The four containers' limits (384m, 1g, 512m, 128m) add up to the instance's whole 2 GiB, and the 1 GB swap file is the cushion. At the first boot, check `docker stats` and the kernel log for out-of-memory kills. |
+| A failing deploy check blocks teardown too | Every `cdk` command builds and checks the server bundle first, so `cdk destroy` fails while `deploy/` breaks a rule. Restore `deploy/` and run it again. |
+| Images are pinned by tag, not by digest | A moved tag would run with the database password and n8n's encryption key. Digests are a later hardening. |

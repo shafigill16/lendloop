@@ -20,8 +20,11 @@ makes the demo account an admin from the command line.
 ## Consequences
 
 - Reviewers see the whole product without an account request or a shared password.
-- Whoever holds the code can use it until it ends, and it can be forwarded. Revoking it early means
-  changing the variable and redeploying production.
+- Whoever holds the code can use it until it ends, and it can be forwarded. Revoking it early has two
+  levers. Changing the variable needs a redeploy of production, and a redeploy alone does not end a session
+  that was already created. For a leak, first run `operator:revokeAdmin` for the demo account, which takes
+  its admin powers away at once because the role is read on every call, then end its sessions in Clerk,
+  then change the code and redeploy, and run `operator:grantAdmin` again when a new link is issued.
 - The rate limit is in memory and best effort; the length of the code is the real barrier.
 - The audit entry is written from the browser, so it records use through the accept page only. The
   server also logs one fixed line for each token it issues.
