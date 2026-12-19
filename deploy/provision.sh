@@ -42,7 +42,7 @@ mkdir -p "$R/etc"
 step "swap file"
 if ! swapon --noheadings --show=NAME | grep -x "$SWAP" > /dev/null; then
   [ "$(stat -c %s "$SWAP" 2> /dev/null || echo 0)" = 1073741824 ] || { rm -f "$SWAP"; dd if=/dev/zero of="$SWAP" bs=1M count=1024 status=none; }
-  chmod 600 "$SWAP"; mkswap -q "$SWAP"; swapon "$SWAP"
+  chmod 600 "$SWAP"; mkswap "$SWAP" > /dev/null; swapon "$SWAP"
 fi
 grep -q "^$SWAP " "$FSTAB" 2> /dev/null || echo "$SWAP none swap sw 0 0" >> "$FSTAB"
 

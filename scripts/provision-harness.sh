@@ -44,7 +44,7 @@ install() {
 }
 systemctl() { log "systemctl $*"; }
 chown() { log "chown $*"; }
-mkswap() { log "mkswap $*"; }
+mkswap() { case " $* " in *" -q "*) echo "mkswap: invalid option -- q" >&2; return 1 ;; esac; log "mkswap $*"; }
 swapon() {
   log "swapon $*"
   case "$*" in
