@@ -34,7 +34,13 @@ describe("the privacy page", () => {
 
   test("says what it is and the date of the last update", () => {
     expect(text).toContain("demonstration project");
-    expect(text).toContain("2026-12-18");
+    expect(text).toContain("2026-12-19");
+  });
+
+  test("says people invited to the admin screens see whole names, listings and loans, not email addresses", () => {
+    expect(text).toContain(
+      "People the operator invites to look at the admin screens also see members' whole names, listings and loans, but not email addresses.",
+    );
   });
 
   test("leads to the project's issues page for deletion and questions", () => {

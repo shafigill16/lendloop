@@ -12,7 +12,7 @@ export default function PrivacyPage() {
       <div className="flex flex-col gap-2">
         <h1 className="text-2xl font-semibold tracking-tight">Privacy</h1>
         <p className="text-sm text-muted-foreground">
-          Last updated: 2026-12-18
+          Last updated: 2026-12-19
         </p>
       </div>
 
@@ -60,6 +60,9 @@ export default function PrivacyPage() {
           other&apos;s first name and the loan details. Anyone, signed in or
           not, can see the name and category of listings that are available.
           The operator can see everything stored, including email addresses.
+          People the operator invites to look at the admin screens also see
+          members&apos; whole names, listings and loans, but not email
+          addresses.
         </p>
       </section>
 
