@@ -23,7 +23,7 @@ function WhenStored({
 
 // Where the sign-in button goes: the sign-in page, told to come back to this page afterwards (Clerk
 // reads `redirect_url`). Only a path on this site is ever passed: one that starts with a single
-// slash. Anything else, such as `//host`, `/\host` or `https://host`, could send a visitor
+// slash. Anything else (a double slash, a backslash, a full address), could send a visitor
 // elsewhere, so it is dropped and the plain sign-in page is used.
 export function signInHref(path: string | null | undefined): string {
   if (
