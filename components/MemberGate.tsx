@@ -49,8 +49,9 @@ export function MemberGate({
   children,
 }: {
   fallback: ReactNode;
-  // Why a visitor who is signed out would want to sign in, on this page.
-  signedOut: string;
+  // Why a visitor who is signed out would want to sign in, on this page. A sentence, or a
+  // component that says it (and may show what the public can see of the page).
+  signedOut: ReactNode;
   children: ReactNode;
 }) {
   const pathname = usePathname();
@@ -59,7 +60,11 @@ export function MemberGate({
       <AuthLoading>{fallback}</AuthLoading>
       <Unauthenticated>
         <div className="flex flex-col items-start gap-4 rounded-xl border border-dashed px-4 py-10">
-          <p className="text-sm text-muted-foreground">{signedOut}</p>
+          {typeof signedOut === "string" ? (
+            <p className="text-sm text-muted-foreground">{signedOut}</p>
+          ) : (
+            signedOut
+          )}
           <Button asChild>
             <Link href={signInHref(pathname)}>Sign in to lend or borrow</Link>
           </Button>

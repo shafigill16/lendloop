@@ -11,6 +11,7 @@ import { CATEGORY_LABELS, CONDITION_LABELS } from "@/convex/lib/constants";
 import type { ToolSummary } from "@/convex/tools";
 import { RequestForm } from "@/components/loans/RequestForm";
 import { MemberGate } from "@/components/MemberGate";
+import { SignedOutTool } from "@/components/tools/SignedOutTool";
 import { AvailabilityBadge } from "@/components/tools/AvailabilityBadge";
 import { TrustedLenderBadge } from "@/components/tools/TrustedLenderBadge";
 import { Badge } from "@/components/ui/badge";
@@ -145,7 +146,7 @@ export default function ToolPage() {
       </Button>
       <MemberGate
         fallback={<DetailSkeleton />}
-        signedOut="Sign in to see this tool and ask to borrow it."
+        signedOut={<SignedOutTool />}
       >
         <ToolDetail />
       </MemberGate>
