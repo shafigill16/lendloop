@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 770" width="1280" height="770" role="img" aria-labelledby="title desc">
+  <title id="title">LendLoop architecture</title>
+  <desc id="desc">A browser talks to a Next.js site on Vercel, to Clerk for sign-in and to Convex for live data. Convex holds the database, the business rules and an outbox. The outbox sends signed webhook calls to Caddy on one AWS instance, which passes them to n8n. n8n reads and reports back to Convex with signed calls and sends email through Resend. The site reports errors to Sentry without personal data.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+    <style>
+      text { font-family: Inter, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .col { font-size: 11px; font-weight: 600; letter-spacing: 1.4px; fill: #94a3b8; }
+      .name { font-size: 15px; font-weight: 600; fill: #0f172a; }
+      .note { font-size: 12.5px; fill: #475569; }
+      .label { font-size: 12px; font-weight: 500; fill: #334155; }
+      .foot { font-size: 12px; fill: #64748b; }
+      .edge { fill: none; stroke: #334155; stroke-width: 1.6; }
+      .line { fill: none; stroke: #94a3b8; stroke-width: 1.6; }
+      .dash { stroke-dasharray: 6 5; }
+      .card { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.5; }
+      .app { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+      .convex { fill: #eef2ff; stroke: #818cf8; stroke-width: 1.5; }
+      .aws { fill: #fff7ed; stroke: #fb923c; stroke-width: 1.5; }
+      .out { fill: #f0fdf4; stroke: #4ade80; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1279" height="769" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+
+  <!-- column headings -->
+  <text class="col" x="30" y="40">VISITORS</text>
+  <text class="col" x="300" y="40">HOSTED SERVICES</text>
+  <text class="col" x="770" y="40">AUTOMATION</text>
+  <text class="col" x="1150" y="40">EMAIL AND ERRORS</text>
+
+  <!-- browser -->
+  <rect class="card" x="30" y="210" width="140" height="110" rx="10"/>
+  <text class="name" x="100" y="258" text-anchor="middle">Browser</text>
+  <text class="note" x="100" y="279" text-anchor="middle">Neighbours and</text>
+  <text class="note" x="100" y="296" text-anchor="middle">reviewers</text>
+
+  <!-- vercel -->
+  <rect class="app" x="300" y="60" width="250" height="110" rx="10"/>
+  <text class="name" x="318" y="92">Next.js 16 site</text>
+  <text class="note" x="318" y="114">Vercel, App Router</text>
+  <text class="note" x="318" y="132">Pages, security headers and</text>
+  <text class="note" x="318" y="149">the private reviewer link</text>
+
+  <!-- clerk -->
+  <rect class="app" x="300" y="220" width="250" height="90" rx="10"/>
+  <text class="name" x="318" y="252">Clerk</text>
+  <text class="note" x="318" y="274">Sign-up, sign-in and</text>
+  <text class="note" x="318" y="291">session tokens</text>
+
+  <!-- convex group -->
+  <rect class="convex" x="300" y="360" width="250" height="340" rx="12"/>
+  <text class="name" x="318" y="390">Convex</text>
+  <text class="note" x="318" y="408">Production deployment</text>
+  <rect class="card" x="320" y="418" width="210" height="60" rx="8"/>
+  <text class="name" x="334" y="443" style="font-size:14px">Outbox and sweep</text>
+  <text class="note" x="334" y="463">Retries, 10-minute sweep</text>
+  <rect class="card" x="320" y="500" width="210" height="110" rx="8"/>
+  <text class="name" x="334" y="526" style="font-size:14px">Database and functions</text>
+  <text class="note" x="334" y="548">All business rules and</text>
+  <text class="note" x="334" y="565">permission checks, and the</text>
+  <text class="note" x="334" y="582">signed endpoints n8n calls</text>
+  <rect class="card" x="320" y="640" width="210" height="46" rx="8"/>
+  <text class="note" x="334" y="668">Scheduled jobs and reminders</text>
+
+  <!-- aws group -->
+  <rect class="aws" x="770" y="360" width="300" height="340" rx="12"/>
+  <text class="name" x="788" y="390">One EC2 t4g.small</text>
+  <text class="note" x="788" y="408">us-east-1, ports 80 and 443 only</text>
+  <rect class="card" x="790" y="418" width="260" height="60" rx="8"/>
+  <text class="name" x="804" y="443" style="font-size:14px">Caddy</text>
+  <text class="note" x="804" y="463">TLS, headers and webhook rules</text>
+  <rect class="card" x="790" y="508" width="260" height="94" rx="8"/>
+  <text class="name" x="804" y="534" style="font-size:14px">n8n 3.5.5</text>
+  <text class="note" x="804" y="556">Three workflows: send a</text>
+  <text class="note" x="804" y="573">notification, overdue reminders,</text>
+  <text class="note" x="804" y="590">report a failed run</text>
+  <rect class="card" x="790" y="640" width="125" height="46" rx="8"/>
+  <text class="name" x="852.5" y="668" text-anchor="middle" style="font-size:14px">Postgres</text>
+  <rect class="card" x="925" y="640" width="125" height="46" rx="8"/>
+  <text class="name" x="987.5" y="668" text-anchor="middle" style="font-size:14px">Task runner</text>
+  <path class="line" d="M 852.5 602 V 640"/>
+  <path class="line" d="M 987.5 602 V 640"/>
+
+  <!-- resend and sentry -->
+  <rect class="out" x="1150" y="508" width="110" height="94" rx="10"/>
+  <text class="name" x="1205" y="552" text-anchor="middle">Resend</text>
+  <text class="note" x="1205" y="572" text-anchor="middle">Delivers email</text>
+  <rect class="out" x="1150" y="60" width="110" height="110" rx="10"/>
+  <text class="name" x="1205" y="108" text-anchor="middle">Sentry</text>
+  <text class="note" x="1205" y="128" text-anchor="middle">Error reports</text>
+
+  <!-- browser to hosted services -->
+  <path class="edge" marker-end="url(#arrow)" d="M 170 265 H 220 Q 232 265 232 253 V 127 Q 232 115 244 115 H 300"/>
+  <path class="edge" marker-end="url(#arrow)" d="M 170 265 H 300"/>
+  <path class="edge" marker-start="url(#arrow)" marker-end="url(#arrow)" d="M 100 320 V 432 Q 100 444 112 444 H 300"/>
+  <text class="label" x="266" y="109" text-anchor="middle">pages</text>
+  <text class="label" x="266" y="259" text-anchor="middle">sign in</text>
+  <text class="label" x="200" y="436" text-anchor="middle">live data</text>
+
+  <!-- between the hosted services -->
+  <path class="edge" marker-end="url(#arrow)" d="M 425 170 V 220"/>
+  <text class="label" x="437" y="200">checks the session</text>
+  <path class="line" d="M 425 310 V 360"/>
+  <text class="label" x="437" y="340">session tokens</text>
+
+  <!-- convex and n8n -->
+  <path class="edge" marker-end="url(#arrow)" d="M 530 448 H 790"/>
+  <text class="label" x="660" y="438" text-anchor="middle">signed POST /webhook/…</text>
+  <path class="edge" marker-end="url(#arrow)" d="M 790 555 H 530"/>
+  <text class="label" x="660" y="530" text-anchor="middle">signed GET and POST</text>
+  <text class="label" x="660" y="545" text-anchor="middle">/automation/…</text>
+
+  <path class="edge" marker-end="url(#arrow)" d="M 1050 555 H 1150"/>
+  <text class="label" x="1100" y="545" text-anchor="middle">email API</text>
+  <path class="edge dash" marker-end="url(#arrow)" d="M 550 115 H 1150"/>
+  <text class="label" x="850" y="105" text-anchor="middle">errors, with no personal data</text>
+
+  <!-- footnote -->
+  <path d="M 30 728 H 1250" fill="none" stroke="#e2e8f0" stroke-width="1"/>
+  <text class="foot" x="30" y="750">Cloudflare holds DNS only: every record is DNS only and nothing is proxied. The whole AWS side is one CDK stack in infra/.</text>
+</svg>

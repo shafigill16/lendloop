@@ -43,35 +43,9 @@ private, time-limited link out of band; how that link works, and how it is revok
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  B[Browser]
-  subgraph Vercel
-    W[Next.js site]
-  end
-  subgraph Convex
-    C[(Database and functions)]
-    O[Outbox and sweep]
-  end
-  CL[Clerk sign-in]
-  subgraph EC2["One EC2 instance, us-east-1"]
-    CA[Caddy] --> N[n8n]
-    N --> P[(Postgres)]
-    N --- R[Task runner]
-  end
-  RS[Resend]
-  S[Sentry]
-
-  B -->|pages| W
-  B -->|sign in| CL
-  B <-->|live queries and mutations| C
-  W -->|session check| CL
-  C --- O
-  O -->|"signed POST /webhook/..."| CA
-  N -->|"signed GET and POST /automation/..."| C
-  N -->|email API| RS
-  W -.->|"errors, no personal data"| S
-```
+<p align="center">
+  <img src="docs/architecture.svg" alt="LendLoop architecture: a browser talks to the Next.js site on Vercel, to Clerk for sign-in and to Convex for live data. Convex holds the database, the business rules and an outbox. The outbox sends signed webhook calls to Caddy and n8n on one AWS instance. n8n reads from and reports to Convex with signed calls and sends email through Resend. The site reports errors to Sentry with no personal data." width="100%">
+</p>
 
 | Part | What it does | Where it runs |
 | --- | --- | --- |
