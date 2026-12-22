@@ -132,6 +132,11 @@ describe("the home page, signed out", () => {
     }
   });
 
+  test("lays the seven stack cards out 1, 2 and 4 across, so no card is left alone on a row", () => {
+    const { html } = render(<Home />);
+    expect(html).toContain("sm:grid-cols-2 lg:grid-cols-4");
+  });
+
   test("has headings in order: one h1, then h2 sections, with h3 only inside them", () => {
     const { html } = render(<Home />);
     const levels = [...html.matchAll(/<h([1-6])[ >]/g)].map((m) => Number(m[1]));
@@ -303,6 +308,7 @@ const SOURCES = [
   "components/home/HowItsBuilt.tsx",
   "components/home/PublicTools.tsx",
   "components/home/SignedOutSections.tsx",
+  "components/tools/SignedOutTool.tsx",
   "components/home/links.ts",
   "public/logo.svg",
 ];

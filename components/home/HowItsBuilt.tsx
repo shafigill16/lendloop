@@ -99,7 +99,7 @@ export function HowItsBuilt() {
 
       <div className="flex flex-col gap-3">
         <h3 className="font-medium">What it runs on</h3>
-        <ul role="list" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ul role="list" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {STACK.map((item) => (
             <li key={item.name}>
               <Card size="sm" className="h-full">

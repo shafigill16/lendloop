@@ -139,7 +139,13 @@ beforeEach(() => {
 
 describe.each([
   { name: "tools", page: <ToolsPage />, loading: "Loading tools" },
-  { name: "tool", page: <ToolPage />, loading: "Loading tool" },
+  {
+    name: "tool",
+    page: <ToolPage />,
+    loading: "Loading tool",
+    // A visitor who is signed out is shown the tool's name and category when it is in the public list.
+    signedOutAsks: ["tools:listPublic"],
+  },
   { name: "my listings", page: <ListingsPage />, loading: "Loading your listings" },
   { name: "my requests", page: <RequestsPage />, loading: "Loading your requests" },
   {
@@ -149,7 +155,15 @@ describe.each([
   },
   { name: "loan", page: <LoanPage />, loading: "Loading request" },
   { name: "admin", page: <AdminPage />, loading: "Loading page" },
-])("the $name page, before there is anything to show", ({ page, loading }) => {
+])("the $name page, before there is anything to show", ({
+  page,
+  loading,
+  signedOutAsks = [],
+}: {
+  page: ReactElement;
+  loading: string;
+  signedOutAsks?: string[];
+}) => {
   test("is loading while sign-in is being checked", () => {
     mock.auth = "loading";
     const { text } = render(page);
@@ -157,11 +171,11 @@ describe.each([
     expect(text).not.toContain(SIGN_IN);
   });
 
-  test("asks someone who is signed out to sign in, and asks the server nothing", () => {
+  test("asks someone who is signed out to sign in, and asks the server nothing but the public list", () => {
     mock.auth = "signedOut";
     const { text } = render(page);
     expect(text).toContain(SIGN_IN);
-    expect(mock.asked).toEqual([]);
+    expect(mock.asked.map((call) => call.name)).toEqual(signedOutAsks);
   });
 
   // Right after sign-up, users.me is null until users.store has run. The pages wait, and do not
