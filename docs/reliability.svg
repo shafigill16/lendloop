@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 650" width="960" height="650" role="img" aria-labelledby="title desc">
+  <title id="title">How a notification is sent and reported</title>
+  <desc id="desc">Five steps between a Convex mutation, the outbox row, n8n and Resend. One: the mutation writes the change and the outbox row in one transaction. Two: the outbox sends a signed POST to n8n with a 10 second limit. Three: n8n answers 202 accepted, or 401 if the signature is wrong. Four: n8n sends the email through Resend with an idempotency key. Five: n8n sends a signed report back to Convex, sent or failed. A failed try is retried after 1 minute, 5 minutes, 30 minutes and 2 hours.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+    <style>
+      text { font-family: Inter, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .name { font-size: 15px; font-weight: 600; fill: #0f172a; }
+      .note { font-size: 12.5px; fill: #475569; }
+      .label { font-size: 13px; font-weight: 600; fill: #1e293b; }
+      .step { font-size: 12px; font-weight: 700; fill: #ffffff; }
+      .edge { fill: none; stroke: #334155; stroke-width: 1.6; }
+      .back { fill: none; stroke: #334155; stroke-width: 1.6; stroke-dasharray: 6 5; }
+      .life { fill: none; stroke: #cbd5e1; stroke-width: 1.4; stroke-dasharray: 3 5; }
+      .badge { fill: #334155; }
+      .convex { fill: #eef2ff; stroke: #818cf8; stroke-width: 1.5; }
+      .aws { fill: #fff7ed; stroke: #fb923c; stroke-width: 1.5; }
+      .out { fill: #f0fdf4; stroke: #4ade80; stroke-width: 1.5; }
+      .retry { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1.5; }
+      .halo { paint-order: stroke; stroke: #ffffff; stroke-width: 7px; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="649" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+
+  <!-- lifelines -->
+  <path class="life" d="M 120 82 V 500"/>
+  <path class="life" d="M 360 82 V 500"/>
+  <path class="life" d="M 600 82 V 500"/>
+  <path class="life" d="M 840 82 V 500"/>
+
+  <!-- participants -->
+  <rect class="convex" x="20" y="30" width="200" height="52" rx="10"/>
+  <text class="name" x="120" y="52" text-anchor="middle">Convex mutation</text>
+  <text class="note" x="120" y="70" text-anchor="middle">Changes the data</text>
+  <rect class="convex" x="260" y="30" width="200" height="52" rx="10"/>
+  <text class="name" x="360" y="52" text-anchor="middle">Outbox row</text>
+  <text class="note" x="360" y="70" text-anchor="middle">The notification to send</text>
+  <rect class="aws" x="500" y="30" width="200" height="52" rx="10"/>
+  <text class="name" x="600" y="52" text-anchor="middle">n8n</text>
+  <text class="note" x="600" y="70" text-anchor="middle">On the AWS instance</text>
+  <rect class="out" x="740" y="30" width="200" height="52" rx="10"/>
+  <text class="name" x="840" y="52" text-anchor="middle">Resend</text>
+  <text class="note" x="840" y="70" text-anchor="middle">Delivers the email</text>
+
+  <!-- 1: mutation to outbox -->
+  <path class="edge" marker-end="url(#arrow)" d="M 131 140 H 360"/>
+  <circle class="badge" cx="120" cy="140" r="11"/>
+  <text class="step" x="120" y="144.5" text-anchor="middle">1</text>
+  <text class="label" x="246" y="130" text-anchor="middle">Write the change and the row</text>
+  <text class="note" x="246" y="160" text-anchor="middle">in one transaction</text>
+
+  <!-- 2: outbox to n8n -->
+  <path class="edge" marker-end="url(#arrow)" d="M 371 220 H 600"/>
+  <circle class="badge" cx="360" cy="220" r="11"/>
+  <text class="step" x="360" y="224.5" text-anchor="middle">2</text>
+  <text class="label" x="486" y="210" text-anchor="middle">Signed POST</text>
+  <text class="note" x="486" y="240" text-anchor="middle">10 second limit</text>
+
+  <!-- 3: n8n answers -->
+  <path class="back" marker-end="url(#arrow)" d="M 589 300 H 360"/>
+  <circle class="badge" cx="600" cy="300" r="11"/>
+  <text class="step" x="600" y="304.5" text-anchor="middle">3</text>
+  <text class="label" x="474" y="290" text-anchor="middle">202 accepted</text>
+  <text class="note" x="474" y="320" text-anchor="middle">or 401 if the signature is wrong</text>
+
+  <!-- 4: n8n to resend -->
+  <path class="edge" marker-end="url(#arrow)" d="M 611 380 H 840"/>
+  <circle class="badge" cx="600" cy="380" r="11"/>
+  <text class="step" x="600" y="384.5" text-anchor="middle">4</text>
+  <text class="label" x="726" y="370" text-anchor="middle">Send the email</text>
+  <text class="note" x="726" y="400" text-anchor="middle">with an idempotency key</text>
+
+  <!-- 5: n8n reports back -->
+  <path class="back" marker-end="url(#arrow)" d="M 589 460 H 120"/>
+  <circle class="badge" cx="600" cy="460" r="11"/>
+  <text class="step" x="600" y="464.5" text-anchor="middle">5</text>
+  <text class="label halo" x="360" y="450" text-anchor="middle">Signed report back: sent or failed</text>
+
+  <!-- retry note -->
+  <rect class="retry" x="20" y="530" width="920" height="96" rx="10"/>
+  <text class="name" x="40" y="558" style="font-size:14px">If a try fails</text>
+  <text class="note" x="40" y="580">Convex tries again after 1 minute, 5 minutes, 30 minutes and 2 hours. The fifth failure ends the row as failed,</text>
+  <text class="note" x="40" y="598">and an admin can send it again. A sweep every 10 minutes puts back any row that has waited more than 15 minutes.</text>
+</svg>

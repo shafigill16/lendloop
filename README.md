@@ -229,18 +229,9 @@ differ between a PC and production appear as `__LENDLOOP_API_URL__`, `__EMAIL_FR
 
 ## Reliability
 
-```mermaid
-sequenceDiagram
-  participant App as Convex mutation
-  participant Out as Outbox row
-  participant N as n8n
-  participant R as Resend
-  App->>Out: write the change and the row, one transaction
-  Out->>N: signed POST (10 second limit)
-  N-->>Out: 202 accepted, or 401 if the signature is wrong
-  N->>R: send, with an idempotency key
-  N->>App: signed report: sent or failed
-```
+<p align="center">
+  <img src="docs/reliability.svg" alt="How a notification is sent and reported, in five steps. One: the Convex mutation writes the change and the outbox row in one transaction. Two: the outbox sends a signed POST to n8n, with a 10 second limit. Three: n8n answers 202 accepted, or 401 if the signature is wrong. Four: n8n sends the email through Resend with an idempotency key. Five: n8n sends a signed report back to Convex, sent or failed. A failed try is retried after 1 minute, 5 minutes, 30 minutes and 2 hours." width="100%">
+</p>
 
 - **Outbox.** A notification is a database row written in the same transaction as the change it
   reports: a change that rolls back never announces itself, and one that commits always does.
