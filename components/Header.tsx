@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { UserButton } from "@clerk/nextjs";
 import { Authenticated, AuthLoading, Unauthenticated } from "convex/react";
+import { Logo } from "@/components/Logo";
 import { useMe } from "@/components/StoreUser";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -63,9 +64,10 @@ export function Header() {
       <div className="mx-auto flex w-full max-w-5xl flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 sm:py-3">
         <Link
           href="/"
-          className="rounded-md text-lg font-semibold tracking-tight outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+          aria-label="LendLoop home"
+          className="rounded-md outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
         >
-          LendLoop
+          <Logo />
         </Link>
         <AuthLoading>
           <Skeleton aria-hidden="true" className="ml-auto h-7 w-28" />

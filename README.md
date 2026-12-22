@@ -1,3 +1,5 @@
+<p align="center"><img src="public/logo.svg" width="72" alt="LendLoop"></p>
+
 # LendLoop
 
 Borrow what you need. Lend what you don't.
